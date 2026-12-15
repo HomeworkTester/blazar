@@ -62,6 +62,7 @@ blazar
 | [Обновления](docs/updates.md) | Как работает автопроверка, как установить новую версию, как сохранить настройки, разбор ошибок. |
 | [Разработка](docs/development.md) | Архитектура, сборка, тесты, скриншоты и релизный процесс. |
 | [FAQ](docs/faq.md) | Частые вопросы и ограничения. |
+| [История изменений](CHANGELOG.md) | Что изменилось в релизах. |
 
 Пошаговые примеры конфигурации — в [`examples/config.toml`](examples/config.toml) и [`examples/automation.toml`](examples/automation.toml).
 
@@ -131,6 +132,10 @@ post_disconnect = 'printf "%s exit=%s duration=%s ms\n" "$BLAZAR_PROFILE" "$BLAZ
 - Blazar не отправляет телеметрию и не загружает конфигурацию в сеть. Проверка обновлений — анонимный HTTPS-запрос к публичному GitHub API.
 
 Если нашли уязвимость, пожалуйста, не публикуйте секреты в issue — см. [SECURITY.md](SECURITY.md).
+
+## Участие
+
+См. [CONTRIBUTING.md](CONTRIBUTING.md). Для изменений в интерфейсе приветствуются обезличенные скриншоты и описание проверки в GUI.
 
 ## Лицензия
 

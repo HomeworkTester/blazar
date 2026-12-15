@@ -87,7 +87,13 @@ PTY child exits
 cargo test --locked update
 ```
 
-Юнит-тесты проверяют разбор версий, выбор релиза/ветки и формат SHA-256. Сетевой сценарий проверяется на реальном публичном релизе:
+Юнит-тесты проверяют разбор версий, выбор релиза/ветки, формат SHA-256 и помощник замены бинарника. Сетевые тесты скачивания и поиска ассетов по тегу запускаются вручную:
+
+```bash
+cargo test update -- --ignored
+```
+
+Они требуют доступ к GitHub и опубликованному релизу v0.2.0. Сетевой сценарий целиком проверяется на реальном публичном релизе:
 
 1. Соберите версию с `Cargo.toml` меньше опубликованной.
 2. Запустите приложение с отдельным `BLAZAR_CONFIG_DIR` и `BLAZAR_DATA_DIR`.
@@ -149,9 +155,9 @@ export BLAZAR_DEMO_LAYOUT=2top1
 6. Переведите ветку `release` на тот же коммит.
 
 ```bash
-git tag -a v0.2.0 -m "Blazar 0.2.0"
-git push origin main v0.2.0
-git branch -f release v0.2.0
+git tag -a v0.2.1 -m "Blazar 0.2.1"
+git push origin main v0.2.1
+git branch -f release v0.2.1
 git push --force-with-lease origin release
 ```
 

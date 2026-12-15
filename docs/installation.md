@@ -23,7 +23,7 @@ Blazar — один исполняемый файл. Он не требует д
 Установка в текущего пользователя:
 
 ```bash
-TAG=v0.2.0   # замените на нужный тег
+TAG=v0.2.1   # замените на нужный тег
 
 mkdir -p ~/.local/bin
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu"

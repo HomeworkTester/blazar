@@ -244,7 +244,11 @@ fn http_get(url: &str, accept: &str) -> Result<ureq::Response, String> {
                             text.chars().take(240).collect()
                         }
                     });
-                format!("GitHub API вернул {code}: {message}")
+                if matches!(code, 403 | 429) && message.to_lowercase().contains("rate limit") {
+                    "GitHub ограничил частоту запросов. Повторите проверку позже.".to_owned()
+                } else {
+                    format!("GitHub API вернул {code}: {message}")
+                }
             }
             ureq::Error::Transport(err) => format!("нет соединения с GitHub: {err}"),
         })
@@ -293,8 +297,35 @@ fn fetch_branch_version() -> Result<Version, String> {
         .ok_or_else(|| format!("в ветке release некорректный VERSION: {}", text.trim()))
 }
 
+/// Build release metadata from the conventional GitHub Release URL when the
+/// API is unavailable. This keeps updates working for users behind a shared
+/// IP with an exhausted anonymous API limit: the release branch provides the
+/// version and the release download URLs are verified via the checksum asset.
+fn release_from_tag(version: Version) -> Result<ReleaseInfo, String> {
+    let tag = format!("v{version}");
+    let base = format!("{REPOSITORY_URL}/releases/download/{tag}");
+    let asset_url = format!("{base}/{ASSET_NAME}");
+    let checksum_url = format!("{base}/{CHECKSUM_NAME}");
+    let checksum_text = http_get(&checksum_url, "text/plain")?
+        .into_string()
+        .map_err(|err| format!("не удалось прочитать checksum релиза: {err}"))?;
+    if parse_checksum(&checksum_text).is_none() {
+        return Err("checksum релиза в неожиданном формате".into());
+    }
+    Ok(ReleaseInfo {
+        version,
+        tag: tag.clone(),
+        name: format!("Blazar {version}"),
+        html_url: format!("{REPOSITORY_URL}/releases/tag/{tag}"),
+        published_at: String::new(),
+        notes: String::new(),
+        asset_url: Some(asset_url),
+        checksum_url: Some(checksum_url),
+    })
+}
+
 pub fn check_for_update(current: Version) -> UpdateCheck {
-    let (release, release_error) = match fetch_latest_release() {
+    let (mut release, mut release_error) = match fetch_latest_release() {
         Ok(release) => (Some(release), None),
         Err(err) => (None, Some(err)),
     };
@@ -302,6 +333,16 @@ pub fn check_for_update(current: Version) -> UpdateCheck {
         Ok(version) => (Some(version), None),
         Err(err) => (None, Some(err)),
     };
+    if let Some(branch) = branch_version
+        && branch > current
+        && release
+            .as_ref()
+            .is_none_or(|latest| branch > latest.version)
+        && let Ok(fallback) = release_from_tag(branch)
+    {
+        release = Some(fallback);
+        release_error = None;
+    }
     UpdateCheck {
         current,
         release,
@@ -538,6 +579,16 @@ pub fn schedule_install(
             ));
         }
     }
+    spawn_update_helper(std::process::id(), &staged.path, target, data_dir, relaunch)
+}
+
+fn spawn_update_helper(
+    pid: u32,
+    staged: &Path,
+    target: &Path,
+    data_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
     let directory = data_dir.join("updates");
     config::harden_dir(&directory);
     let log = directory.join("update.log");
@@ -546,8 +597,8 @@ pub fn schedule_install(
         .arg("-c")
         .arg(UPDATE_HELPER)
         .arg("blazar-update")
-        .arg(std::process::id().to_string())
-        .arg(&staged.path)
+        .arg(pid.to_string())
+        .arg(staged)
         .arg(target)
         .arg(&log)
         .arg(if relaunch { "1" } else { "0" })
@@ -648,5 +699,80 @@ mod tests {
         );
         assert!(parse_checksum("not-a-checksum").is_none());
         assert!(parse_checksum(&"z".repeat(64)).is_none());
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        let _ = fs::create_dir_all(&base);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = base.join(format!("{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_replaces_target_after_process_exit() {
+        let base = unique_test_dir("update-helper");
+        let target = base.join("blazar");
+        let staged = base.join("blazar.new");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.2")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        spawn_update_helper(pid, &staged, &target, &base, false).unwrap();
+        let mut child = child;
+        let _ = child.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if fs::read(&target).is_ok_and(|bytes| bytes == b"new") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(base.join("blazar.bak").is_file());
+        assert!(
+            fs::read_to_string(base.join("updates/update.log"))
+                .unwrap()
+                .contains("updated")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires network and the published v0.2.0 release"]
+    fn downloads_and_verifies_published_release() {
+        let tag = "v0.2.0";
+        let url_base = format!("{REPOSITORY_URL}/releases/download/{tag}");
+        let release = ReleaseInfo {
+            version: Version::new(0, 2, 0),
+            tag: tag.into(),
+            name: "Blazar 0.2.0".into(),
+            html_url: format!("{REPOSITORY_URL}/releases/tag/{tag}"),
+            published_at: String::new(),
+            notes: String::new(),
+            asset_url: Some(format!("{url_base}/{ASSET_NAME}")),
+            checksum_url: Some(format!("{url_base}/{CHECKSUM_NAME}")),
+        };
+        let base = unique_test_dir("update-download");
+        let path = download_release(&release, &base, |_| {}).expect("download and verify");
+        assert!(fs::metadata(&path).unwrap().len() > 1_000_000);
+    }
+
+    #[test]
+    #[ignore = "requires network and the published v0.2.0 release"]
+    fn discovers_release_assets_without_api() {
+        let release = release_from_tag(Version::new(0, 2, 0)).expect("release assets");
+        assert!(release.installable());
+        assert_eq!(release.tag, "v0.2.0");
     }
 }

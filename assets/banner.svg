@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-label="Blazar — нативный терминал для Ubuntu">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070B12"/>
+      <stop offset="0.55" stop-color="#0B1220"/>
+      <stop offset="1" stop-color="#111B30"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#5B8CFF" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#5B8CFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#58A6FF"/>
+      <stop offset="0.5" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#BC8CFF"/>
+    </linearGradient>
+    <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#102033"/>
+      <stop offset="1" stop-color="#05070B"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#8FA8D8" stroke-opacity="0.055" stroke-width="1"/>
+    </pattern>
+    <style>
+      .title { font-family: 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 78px; font-weight: 800; letter-spacing: 7px; fill: #E7ECF3; }
+      .tagline { font-family: 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 25px; fill: #AAB6C8; letter-spacing: 0.2px; }
+      .sub { font-family: 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 15px; fill: #6F7C91; letter-spacing: 3px; }
+      .chip { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 14px; fill: #B9C6DB; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="380" fill="url(#bg)"/>
+  <rect width="1280" height="380" fill="url(#grid)"/>
+  <circle cx="1010" cy="20" r="420" fill="url(#glow)"/>
+  <circle cx="1010" cy="20" r="420" fill="none" stroke="#5B8CFF" stroke-opacity="0.08"/>
+
+  <!-- Orbit mark -->
+  <g transform="translate(78 96)">
+    <svg width="190" height="190" viewBox="0 0 256 256">
+      <rect width="256" height="256" rx="56" fill="url(#logo-bg)" stroke="#1E2A3F"/>
+      <circle cx="128" cy="128" r="26" fill="url(#beam)"/>
+      <g fill="none" stroke="url(#beam)" stroke-linecap="round">
+        <ellipse cx="128" cy="128" rx="92" ry="34" transform="rotate(-28 128 128)" stroke-width="6" opacity="0.8"/>
+        <ellipse cx="128" cy="128" rx="92" ry="34" transform="rotate(28 128 128)" stroke-width="6" opacity="0.55"/>
+        <path d="M128 30 L128 226 M30 128 L226 128" stroke-width="3" opacity="0.35"/>
+      </g>
+      <circle cx="128" cy="128" r="7" fill="#FFFFFF"/>
+    </svg>
+  </g>
+
+  <g transform="translate(310 106)">
+    <text class="title" x="0" y="68">BLAZAR</text>
+    <text class="tagline" x="4" y="118">Терминал для тех, кто держит под контролем много хостов.</text>
+    <text class="sub" x="5" y="160">НАТИВНЫЙ GUI · RUST · UBUNTU</text>
+  </g>
+
+  <g transform="translate(310 297)">
+    <rect x="0" y="0" width="112" height="36" rx="10" fill="#0E1727" stroke="#22304A"/>
+    <text class="chip" x="20" y="23">SSH</text>
+    <rect x="124" y="0" width="148" height="36" rx="10" fill="#0E1727" stroke="#22304A"/>
+    <text class="chip" x="144" y="23">Хуки и макросы</text>
+    <rect x="284" y="0" width="176" height="36" rx="10" fill="#0E1727" stroke="#22304A"/>
+    <text class="chip" x="304" y="23">Evidence-запись</text>
+    <rect x="472" y="0" width="124" height="36" rx="10" fill="#0E1727" stroke="#22304A"/>
+    <text class="chip" x="492" y="23">Дашборд</text>
+  </g>
+
+  <g transform="translate(1060 100)" opacity="0.9">
+    <rect width="160" height="180" rx="16" fill="#0A111D" stroke="#1F2D45"/>
+    <rect x="0" y="0" width="160" height="28" rx="16" fill="#101A2B"/>
+    <circle cx="17" cy="14" r="4" fill="#F85149" opacity="0.75"/>
+    <circle cx="31" cy="14" r="4" fill="#D29922" opacity="0.75"/>
+    <circle cx="45" cy="14" r="4" fill="#3FB950" opacity="0.75"/>
+    <path d="M80 28 L80 180 M0 104 L160 104" stroke="#2A3A56" stroke-width="1"/>
+    <path d="M12 46 L62 46 M12 60 L48 60 M92 46 L146 46 M92 60 L126 60 M12 122 L58 122 M12 136 L42 136 M92 122 L144 122 M92 136 L118 136" stroke="#5B8CFF" stroke-opacity="0.5" stroke-width="5" stroke-linecap="round"/>
+  </g>
+</svg>

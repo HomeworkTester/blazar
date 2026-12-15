@@ -1,0 +1,59 @@
+name: Баг
+description: Что-то работает не так, как описано в документации
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за репорт! **Не прикладывайте** приватные ключи, пароли, токены, реальные адреса хостов и неотредактированные записи терминалов. Для уязвимостей есть отдельная форма в SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Версия Blazar
+      description: Меню → внизу указана версия, либо выведите её из `blazar` / `Cargo.toml`.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Окружение
+      description: Ubuntu, сессия (Wayland/X11), GPU/llvmpipe, версия SSH.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что ожидалось
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Открыть ...
+        2. Нажать ...
+        3. Увидеть ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и события
+      description: Приложите только обезличенные фрагменты (events.log, update.log, вывод терминала). Удалите секреты и реальные имена хостов.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверки
+      options:
+        - label: Я проверил(а), что в тексте и логах нет секретов, ключей и реальных адресов.
+          required: true
+        - label: Я искал(а) похожую проблему в issues.
+          required: true

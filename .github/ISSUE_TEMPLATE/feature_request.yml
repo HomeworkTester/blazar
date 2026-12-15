@@ -1,0 +1,25 @@
+name: Идея или доработка
+description: Предложить возможность, улучшение интерфейса или документации
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Рассмотренные альтернативы
+  - type: input
+    id: version
+    attributes:
+      label: Версия Blazar
+      description: Если идея связана с текущим поведением.

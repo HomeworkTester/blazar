@@ -1,0 +1,111 @@
+# Пример автоматизации Blazar.
+# Скопируйте файл в ~/.config/blazar/config.toml и адаптируйте под себя.
+# Все хосты и домены вымышленные. Скрипты выполняются локально.
+#
+# Проверка синтаксиса:
+#   cargo test
+# Полное описание: docs/automation.md
+
+groups = ["production", "staging"]
+
+[general]
+shell = ""
+font_size = 14.0
+scrollback = 10000
+post_connect_delay_ms = 1200
+include_ssh_config = false
+record_by_default = true
+show_events = true
+restore_workspace = true
+persistent_sessions = false
+
+[theme]
+name = "dark"
+
+# --- production ----------------------------------------------------------
+[[profiles]]
+name = "production"
+kind = "ssh"
+host = "prod.example.com"
+user = "deploy"
+port = 22
+group = "production"
+on_connect = ["cd /srv/app", "export APP_ENV=production"]
+on_connect_delay_ms = 1500
+
+[profiles.hooks]
+# Предохранитель: подключение к production разрешено только при наличии
+# файла-маркера. Ненулевой код pre_connect отменяет подключение.
+pre_connect = 'if [ "$BLAZAR_PROFILE" = "production" ] && [ ! -f "$HOME/.config/blazar/allow-production" ]; then printf "Blazar: создайте %s, чтобы разрешить production\n" "$HOME/.config/blazar/allow-production" >&2; exit 1; fi'
+
+# post_connect выполняется локально. Если notify-send не установлен,
+# команда завершается успешно и не отменяет on_connect.
+post_connect = 'if command -v notify-send >/dev/null 2>&1; then notify-send "Blazar" "Подключено: $BLAZAR_PROFILE ($BLAZAR_HOST)"; fi'
+
+pre_disconnect = 'printf "%s %s: close requested\n" "$(date +%H:%M:%S)" "$BLAZAR_PROFILE" >> "$HOME/.local/share/blazar/session-hooks.log"'
+
+post_disconnect = 'printf "%s %s: exit=%s duration=%s ms recording=%s\n" "$(date +%H:%M:%S)" "$BLAZAR_PROFILE" "$BLAZAR_EXIT_CODE" "$BLAZAR_DURATION_MS" "$BLAZAR_RECORDING" >> "$HOME/.local/share/blazar/session-hooks.log"'
+
+# --- staging -------------------------------------------------------------
+[[profiles]]
+name = "staging"
+kind = "ssh"
+host = "stage.example.com"
+user = "deploy"
+port = 22
+group = "staging"
+on_connect = ["cd /srv/app", "export APP_ENV=staging"]
+
+[profiles.hooks]
+post_connect = 'printf "%s connected to %s\n" "$(date +%H:%M:%S)" "$BLAZAR_HOST" >> "$HOME/.local/share/blazar/session-hooks.log"'
+post_disconnect = 'printf "%s %s: exit=%s duration=%s ms\n" "$(date +%H:%M:%S)" "$BLAZAR_PROFILE" "$BLAZAR_EXIT_CODE" "$BLAZAR_DURATION_MS" >> "$HOME/.local/share/blazar/session-hooks.log"'
+
+# --- локальная оболочка --------------------------------------------------
+[[profiles]]
+name = "Локальная оболочка"
+kind = "local"
+shell = ""
+cwd = ""
+
+# --- скрипты для дашборда ------------------------------------------------
+[[scripts]]
+name = "Проверка диска"
+description = "df и крупнейшие каталоги"
+command = "df -h; du -xh --max-depth=1 / 2>/dev/null | sort -h | tail"
+
+[[scripts]]
+name = "Сервис"
+description = "systemd-статус и последние логи"
+command = "systemctl status app.service --no-pager; journalctl -u app.service -n 100 --no-pager"
+
+# --- макросы -------------------------------------------------------------
+[[macros]]
+name = "Проверка сервисов"
+description = "uptime, docker ps и последние логи"
+commands = [
+  "uptime",
+  "docker ps",
+  "journalctl -u app.service -n 100 --no-pager",
+]
+delay_ms = 300
+# Сначала отправляется Ctrl+C, затем commands. В raw понимаются \xNN, \n, \r, \t, \e.
+raw = ['\x03']
+
+[[macros]]
+name = "Перехват ошибок"
+description = "Остановить вывод и показать последние ошибки"
+commands = ["tail -n 50 /var/log/app.log"]
+raw = ['\x03']
+delay_ms = 250
+
+# --- триггеры ------------------------------------------------------------
+[[triggers]]
+name = "Ошибки сервиса"
+pattern = '(?i)\b(error|panic|fatal|segfault)\b'
+notify = true
+script = 'printf "%s\n" "$BLAZAR_LINE" >> "$HOME/.local/share/blazar/errors.log"'
+
+[[triggers]]
+name = "Потеря соединения"
+pattern = '(?i)(connection (closed|reset)|broken pipe|timeout)'
+notify = true

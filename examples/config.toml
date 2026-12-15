@@ -1,0 +1,59 @@
+# Пример конфигурации Blazar.
+# Скопируйте в ~/.config/blazar/config.toml и поправьте под себя.
+#
+# Строки в одинарных кавычках (literal strings) удобны для regex и shell-сниппетов:
+# обратные слэши в них не интерпретируются TOML.
+
+[general]
+shell = ""
+font_size = 14.0
+scrollback = 10000
+post_connect_delay_ms = 1200
+include_ssh_config = true
+record_by_default = true
+show_events = false
+restore_workspace = true
+persistent_sessions = false
+
+[theme]
+name = "dark"
+
+[[profiles]]
+name = "Локальная оболочка"
+kind = "local"
+
+[[profiles]]
+name = "prod"
+kind = "ssh"
+host = "prod.example.com"   # Host-алиас из ~/.ssh/config или hostname
+user = "deploy"
+port = 22
+# identity = "~/.ssh/id_ed25519"
+# extra_args = ["-J", "bastion.example.com"]
+group = "production"
+on_connect = ["cd /opt/app"]
+on_connect_delay_ms = 1500
+
+[profiles.hooks]
+pre_connect = 'printf "pre_connect host=%s\n" "$BLAZAR_HOST" >> /tmp/blazar-hooks.log'
+post_connect = 'notify-send Blazar "Подключено к $BLAZAR_HOST" || true'
+pre_disconnect = 'printf "pre_disconnect profile=%s\n" "$BLAZAR_PROFILE" >> /tmp/blazar-hooks.log'
+post_disconnect = 'printf "post_disconnect exit=%s ms=%s\n" "$BLAZAR_EXIT_CODE" "$BLAZAR_DURATION_MS" >> /tmp/blazar-hooks.log'
+
+[[scripts]]
+name = "Проверка диска"
+description = "df и крупнейшие каталоги"
+command = "df -h; du -xh --max-depth=1 / 2>/dev/null | sort -h | tail"
+
+[[macros]]
+name = "Проверка сервисов"
+description = "Сервисы и последние логи"
+commands = ["uptime", "docker ps", "journalctl -u app.service -n 100 --no-pager"]
+delay_ms = 300
+raw = ['\x03']
+
+[[triggers]]
+name = "Ошибки"
+pattern = '(?i)\b(error|panic|fatal)\b'
+notify = true
+script = 'printf "%s\n" "$BLAZAR_LINE" >> /tmp/blazar-errors.log'

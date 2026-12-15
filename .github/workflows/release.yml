@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Validate version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          file_version="$(tr -d '\n\r' < VERSION)"
+          echo "Cargo.toml=$version VERSION=$file_version tag=$tag_version"
+          test "$version" = "$tag_version"
+          test "$file_version" = "$tag_version"
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/blazar dist/blazar-x86_64-unknown-linux-gnu
+          strip --strip-unneeded dist/blazar-x86_64-unknown-linux-gnu || true
+          (cd dist && sha256sum blazar-x86_64-unknown-linux-gnu > blazar-x86_64-unknown-linux-gnu.sha256)
+          ls -l dist
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "Blazar ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi

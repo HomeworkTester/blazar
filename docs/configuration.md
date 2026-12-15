@@ -1,0 +1,282 @@
+# Конфигурация
+
+Blazar хранит настройки и пользовательские сущности в TOML-файле. Каталог можно переопределить переменными окружения.
+
+## Файлы и каталоги
+
+| Что | Путь по умолчанию |
+|---|---|
+| Конфигурация | `~/.config/blazar/config.toml` |
+| Резервная копия конфига | `~/.config/blazar/config.toml.bak` |
+| Пароли подключений | `~/.config/blazar/secrets.toml` |
+| Каталог данных | `~/.local/share/blazar/` |
+| Записи сессий | `~/.local/share/blazar/recordings/` |
+| История сессий | `~/.local/share/blazar/sessions.json` |
+| Раскладка | `~/.local/share/blazar/workspace.json` |
+| События | `~/.local/share/blazar/events/events-YYYY-MM-DD.log` |
+| Evidence | `~/.local/share/blazar/evidence/` |
+| Обновления | `~/.local/share/blazar/updates/` |
+
+Переменные окружения:
+
+- `BLAZAR_CONFIG_DIR` — свой каталог конфигурации;
+- `BLAZAR_DATA_DIR` — свой каталог данных.
+
+Если переменная не задана, используются `XDG_CONFIG_HOME`/`XDG_DATA_HOME`, затем `~/.config` и `~/.local/share`.
+
+При первом запуске создаётся `config.toml` с закомментированными примерами. Приватные каталоги создаются с правами `700`, логи и служебные файлы — `600`.
+
+## Синтаксис и правила
+
+- Файл — обычный TOML. Массивы профилей, скриптов, макросов и триггеров задаются как `[[profiles]]`, `[[scripts]]`, `[[macros]]`, `[[triggers]]`.
+- `groups`, `scripts`, `macros`, `triggers` и `profiles` — ключи верхнего уровня. В TOML они должны идти **до первой таблицы** (`[general]`, `[theme]`, `[[profiles]]`).
+- Строки в одинарных кавычках (`'...'`) — literal strings: `\n` внутри них остаётся двумя символами и удобен для `printf`, regex и shell-сниппетов. В двойных кавычках `\n` станет переводом строки.
+- Неизвестные поля игнорируются десериализатором; опечатка в имени необязательного поля может остаться незамеченной.
+- При ошибке разбора Blazar показывает событие с текстом ошибки и запускается с конфигурацией по умолчанию. Проверяйте панель «События».
+- Менеджеры сохраняют файл целиком. Комментарии в `config.toml` при сохранении из интерфейса теряются; перед сохранением остаётся `config.toml.bak`. Если комментарии важны, правьте файл вручную.
+
+## Общие настройки
+
+```toml
+[general]
+shell = ""
+font_size = 14.0
+scrollback = 10000
+post_connect_delay_ms = 1200
+include_ssh_config = true
+record_by_default = true
+show_events = false
+restore_workspace = true
+persistent_sessions = false
+```
+
+| Поле | По умолчанию | Описание |
+|---|---|---|
+| `shell` | `""` | Оболочка для локальных профилей. Пусто — `$SHELL`, затем `/bin/bash`. |
+| `font_size` | `14.0` | Размер шрифта терминала. |
+| `scrollback` | `10000` | Количество строк истории на панель. |
+| `post_connect_delay_ms` | `1200` | Задержка перед `post_connect` и `on_connect`, если для профиля не задана своя. |
+| `include_ssh_config` | `true` | Добавлять `Host`-алиасы из `~/.ssh/config` в список запуска. |
+| `record_by_default` | `true` | Писать ли сырой вывод каждой сессии по умолчанию. |
+| `show_events` | `false` | Открывать панель событий при старте. |
+| `restore_workspace` | `true` | Восстанавливать вкладки и панели при следующем запуске. |
+| `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. |
+
+## Тема
+
+```toml
+[theme]
+name = "dark"   # dark | light
+```
+
+Тема также переключается кнопкой на верхней панели. Переключение из UI сразу сохраняется в конфиг.
+
+## Профили
+
+```toml
+[[profiles]]
+name = "production"
+kind = "ssh"
+host = "prod.example.com"
+user = "deploy"
+port = 22
+identity = "~/.ssh/id_ed25519"
+extra_args = ["-J", "bastion"]
+group = "production"
+on_connect = ["cd /srv/app"]
+on_connect_delay_ms = 1500
+record = true
+auth = "key"
+
+[profiles.hooks]
+pre_connect = 'echo "pre $BLAZAR_PROFILE" >> /tmp/blazar-hooks.log'
+post_connect = 'notify-send Blazar "Подключено: $BLAZAR_HOST"'
+pre_disconnect = 'echo "closing $BLAZAR_PROFILE" >> /tmp/blazar-hooks.log'
+post_disconnect = 'printf "exit=%s ms=%s\n" "$BLAZAR_EXIT_CODE" "$BLAZAR_DURATION_MS" >> /tmp/blazar-hooks.log'
+```
+
+| Поле | Описание |
+|---|---|
+| `name` | Имя профиля. Должно быть уникальным; отображается во вкладках и дашборде. |
+| `kind` | `ssh` или `local`. |
+| `host` | SSH-алиас из `~/.ssh/config` или hostname. Для `local` игнорируется. |
+| `user` | Пользователь SSH. Необязательно. |
+| `port` | Порт SSH. Необязательно. |
+| `identity` | Путь к приватному ключу. Необязательно. |
+| `extra_args` | Дополнительные аргументы, передаваемые `ssh` как массив. |
+| `shell` | Оболочка локального профиля. |
+| `cwd` | Рабочий каталог локального профиля. |
+| `env` | Карта дополнительных переменных окружения процесса. |
+| `hooks` | Таблица `pre_connect`, `post_connect`, `pre_disconnect`, `post_disconnect`. |
+| `on_connect` | Массив команд, которые вводятся в сессию после задержки. |
+| `on_connect_delay_ms` | Своя задержка для профиля; переопределяет `post_connect_delay_ms`. |
+| `record` | `true`/`false` — писать ли сессию; отсутствие — как в общих настройках. |
+| `group` | Группа для дашборда. |
+| `auth` | `key` (ключ/agent) или `password`. |
+| `color`, `tags` | Зарезервированные поля текущего формата; не влияют на интерфейс. |
+
+Пароль не хранится в `config.toml`: при `auth = "password"` он лежит в `secrets.toml` и подмешивается при загрузке. Пустое поле пароля означает, что `ssh` спросит его в терминале.
+
+Импортированные из `~/.ssh/config` алиасы доступны для запуска, но не отображаются как редактируемые профили и не входят в дашборд/группы.
+
+### env
+
+```toml
+[[profiles]]
+name = "staging"
+kind = "ssh"
+host = "staging.example.com"
+env = { TERM = "xterm-256color", APP_ENV = "staging" }
+```
+
+## Хуки
+
+```toml
+[profiles.hooks]
+pre_connect = '...'
+post_connect = '...'
+pre_disconnect = '...'
+post_disconnect = '...'
+```
+
+Хуки — shell-сниппеты, выполняемые **локально** (`sh -c`) с переменными окружения Blazar. Подробная семантика, переменные и рецепты — в [docs/automation.md](automation.md).
+
+Кратко:
+
+- `pre_connect` запускается до создания PTY и блокирует интерфейс на время выполнения. Ненулевой код отменяет подключение.
+- `post_connect` запускается после задержки. Если он завершился ошибкой, `on_connect` не выполняется.
+- `pre_disconnect` запускается перед закрытием сессии; его ошибка не отменяет закрытие.
+- `post_disconnect` запускается после выхода процесса, когда известны `BLAZAR_EXIT_CODE` и `BLAZAR_DURATION_MS`.
+
+Для screen-сессий при повторном подключении `pre_connect`/`on_connect` пропускаются. При отсоединении Blazar от screen `post_disconnect` не выполняется, пока сессия продолжает жить.
+
+## Скрипты для хостов
+
+```toml
+[[scripts]]
+name = "Uptime"
+description = "Время работы хоста"
+command = "uptime"
+```
+
+| Поле | Описание |
+|---|---|
+| `name` | Название в дашборде и палитре. |
+| `description` | Подсказка. |
+| `command` | Shell-команда, вводимая в новую вкладку выбранного хоста. |
+
+Скрипты запускаются с дашборда на одном хосте, группе или выбранных хостах. Несколько выбранных скриптов идут по порядку.
+
+## Макросы
+
+```toml
+[[macros]]
+name = "Проверка сервисов"
+description = "uptime, docker ps и последние логи"
+commands = ["uptime", "docker ps", "journalctl -u app.service -n 100 --no-pager"]
+delay_ms = 300
+raw = ['\x03']
+```
+
+| Поле | Описание |
+|---|---|
+| `name` | Название в палитре. |
+| `description` | Подсказка. |
+| `commands` | Команды, которые вводятся с `Enter`. |
+| `raw` | Сырые байты без `Enter`; отправляются **до** `commands`. |
+| `delay_ms` | Задержка между элементами (минимум 30 мс). |
+
+В `raw` понимаются последовательности `\xNN`, `\n`, `\r`, `\t`, `\e`, `\\`. Макрос отправляется в активную сессию, а при включённом синхронном вводе — во все панели активной вкладки.
+
+## Триггеры
+
+```toml
+[[triggers]]
+name = "Ошибки"
+pattern = '(?i)\b(error|panic|fatal)\b'
+notify = true
+script = 'printf "%s\n" "$BLAZAR_LINE" >> /tmp/blazar-errors.log'
+```
+
+| Поле | Описание |
+|---|---|
+| `name` | Имя триггера в событиях. |
+| `pattern` | Регулярное выражение Rust `regex`. |
+| `notify` | Показать desktop-уведомление через `notify-send`. |
+| `script` | Локальный shell-скрипт, запускаемый в отдельном потоке. |
+
+ANSI-последовательности вырезаются перед сопоставлением. Длинные строки обрезаются до 1000 символов для события и для `BLAZAR_LINE`. Скрипт получает `BLAZAR_MATCH` и `BLAZAR_LINE` с найденной строкой. Слишком широкий regex создаст много событий и потоков — не используйте конструкции, которые дают ложные срабатывания на каждом prompt.
+
+## Secrets
+
+```toml
+# ~/.config/blazar/secrets.toml, chmod 600
+[passwords]
+production = "secret-value"
+```
+
+Файл формируется Blazar автоматически, если в профиле выбран `auth = "password"` и задан пароль. Не коммитьте его и не копируйте в чаты. Значение хранится в открытом виде: это осознанный компромисс локального инструмента; для продакшена предпочтительнее `ssh-agent`.
+
+## Полный пример
+
+```toml
+groups = ["production", "staging"]
+
+[general]
+shell = ""
+font_size = 14.0
+scrollback = 10000
+post_connect_delay_ms = 1200
+include_ssh_config = true
+record_by_default = true
+show_events = false
+restore_workspace = true
+persistent_sessions = false
+
+[theme]
+name = "dark"
+
+[[profiles]]
+name = "Локальная оболочка"
+kind = "local"
+
+[[profiles]]
+name = "production"
+kind = "ssh"
+host = "prod.example.com"
+user = "deploy"
+group = "production"
+on_connect = ["cd /srv/app"]
+
+[profiles.hooks]
+pre_connect = 'echo "open $BLAZAR_PROFILE" >> /tmp/blazar-hooks.log'
+post_connect = 'notify-send Blazar "Подключено: $BLAZAR_HOST"'
+post_disconnect = 'echo "close $BLAZAR_PROFILE exit=$BLAZAR_EXIT_CODE" >> /tmp/blazar-hooks.log'
+
+[[scripts]]
+name = "Uptime"
+description = "Время работы"
+command = "uptime"
+
+[[macros]]
+name = "Статус"
+description = "Состояние сервиса"
+commands = ["systemctl status app.service --no-pager"]
+delay_ms = 250
+
+[[triggers]]
+name = "Ошибки"
+pattern = '(?i)\b(error|panic|fatal)\b'
+notify = true
+script = 'printf "%s\n" "$BLAZAR_LINE" >> /tmp/blazar-errors.log'
+```
+
+Дополнительные готовые примеры: [`examples/config.toml`](../examples/config.toml) и [`examples/automation.toml`](../examples/automation.toml).
+
+## Что происходит при сохранении
+
+- Настройки из «Настройки → Общие/Скрипты» применяются к текущему окну; другие окна должны открыть новое окно или перезапуститься.
+- Менеджер подключений сохраняет `config.toml` и `secrets.toml` сразу после «Сохранить».
+- Тема сохраняется при переключении.
+- Раскладка сохраняется в `workspace.json` при изменении команд и в `on_exit`; история сессий — в `sessions.json`.
+- Обновление Blazar не изменяет ни один из файлов конфигурации и данных.

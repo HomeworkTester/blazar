@@ -2,6 +2,7 @@
 
 use crate::config::{AppConfig, AuthMode, Hooks, Profile, ProfileKind};
 use crate::events::{Level, Runtime};
+use crate::log::LogRecorder;
 use crate::script::run_hook;
 use crate::trigger::{CompiledTrigger, scan_line};
 use alacritty_terminal::event::{Event, EventListener};
@@ -11,7 +12,6 @@ use alacritty_terminal::vte::ansi::Processor;
 use chrono::{DateTime, Local};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -306,7 +306,10 @@ fn shell_program(profile: &Profile, cfg: &AppConfig) -> String {
         .unwrap_or_else(|| "/bin/bash".to_owned())
 }
 
-fn command_spec(profile: &Profile, cfg: &AppConfig) -> Result<(String, Vec<String>), String> {
+pub(crate) fn command_spec(
+    profile: &Profile,
+    cfg: &AppConfig,
+) -> Result<(String, Vec<String>), String> {
     match profile.kind {
         ProfileKind::Local => Ok((shell_program(profile, cfg), Vec::new())),
         ProfileKind::Ssh => {
@@ -432,7 +435,7 @@ fn screen_available() -> bool {
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     term: Arc<Mutex<Term<SessionListener>>>,
-    recorder: Option<Arc<Mutex<File>>>,
+    recorder: Option<Arc<Mutex<LogRecorder>>>,
     triggers: Arc<Vec<CompiledTrigger>>,
     env: HookEnv,
     label: String,
@@ -459,8 +462,7 @@ fn spawn_reader(
             if let Some(recorder) = &recorder
                 && let Ok(mut file) = recorder.lock()
             {
-                let _ = file.write_all(chunk);
-                let _ = file.flush();
+                let _ = file.write_raw(chunk);
             }
 
             line_buf.extend_from_slice(chunk);
@@ -714,7 +716,7 @@ fn visible_command(line: &str) -> Option<String> {
 /// saved password (askpass) is used only for known hosts; first connections
 /// are confirmed interactively in the terminal, so a new host key is never
 /// trusted silently.
-fn host_key_known(profile: &Profile) -> bool {
+pub(crate) fn host_key_known(profile: &Profile) -> bool {
     if profile.host.trim().is_empty() {
         return false;
     }
@@ -759,7 +761,11 @@ fn host_key_known(profile: &Profile) -> bool {
 /// Create a tiny askpass helper that asks this binary for the saved password
 /// of a profile. The secret stays in secrets.toml and never goes into the
 /// environment of the ssh child process.
-fn ensure_askpass_helper(data_dir: &Path, id: u64, profile_name: &str) -> Result<PathBuf, String> {
+pub(crate) fn ensure_askpass_helper(
+    data_dir: &Path,
+    id: u64,
+    profile_name: &str,
+) -> Result<PathBuf, String> {
     let dir = data_dir.join("runtime");
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
@@ -924,7 +930,11 @@ impl Session {
 
         let pair = native_pty_system()
             .openpty(PtySize {
-                rows: 24,
+                // Start with a single row: some shells write the first prompt
+                // at the bottom of the initial screen. Resizing from one row
+                // to the real pane height then leaves the prompt at the top
+                // instead of in the middle of the pane.
+                rows: 1,
                 cols: 80,
                 pixel_width: 0,
                 pixel_height: 0,
@@ -961,7 +971,7 @@ impl Session {
             term_config,
             &TermDims {
                 columns: 80,
-                screen_lines: 24,
+                screen_lines: 1,
             },
             listener,
         );
@@ -980,14 +990,7 @@ impl Session {
                             std::fs::Permissions::from_mode(0o700),
                         );
                     }
-                    let mut options = OpenOptions::new();
-                    options.create(true).append(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    match options.open(path) {
+                    match LogRecorder::create(path, cfg.general.log_max_lines) {
                         Ok(file) => recorder = Some(Arc::new(Mutex::new(file))),
                         Err(err) => {
                             rt.events.push(

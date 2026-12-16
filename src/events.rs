@@ -31,10 +31,21 @@ impl Level {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct EventEntry {
+    pub date: String,
     pub time: String,
     pub session: String,
+    /// Session id parsed from labels like "prod#42". Used to filter the event
+    /// panel by the active tab.
+    pub session_id: Option<u64>,
     pub level: Level,
     pub text: String,
+    /// Original shell command when the event records user input.
+    pub command: Option<String>,
+}
+
+fn session_id_from_label(label: &str) -> Option<u64> {
+    let (_, id) = label.rsplit_once('#')?;
+    id.trim().parse().ok()
 }
 
 /// Shared log for all sessions. Pushing an event wakes the GUI.
@@ -73,11 +84,19 @@ impl EventLog {
 
     pub fn push(&self, session: &str, level: Level, text: impl Into<String>) {
         let now = Local::now();
+        let text = text.into();
+        let command = text
+            .strip_prefix("команда: ")
+            .map(str::to_owned)
+            .filter(|command| !command.is_empty());
         let entry = EventEntry {
+            date: now.format("%Y-%m-%d").to_string(),
             time: now.format("%H:%M:%S").to_string(),
             session: session.to_owned(),
+            session_id: session_id_from_label(session),
             level,
-            text: text.into(),
+            text,
+            command,
         };
         if let Some(path) = &self.file {
             let mut options = OpenOptions::new();
@@ -111,13 +130,6 @@ impl EventLog {
     /// Path of the shared event file, if persistence is enabled.
     pub fn file_path(&self) -> Option<&PathBuf> {
         self.file.as_ref()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or(0)
     }
 
     pub fn snapshot(&self) -> Vec<EventEntry> {
@@ -157,10 +169,15 @@ mod tests {
         let ctx = egui::Context::default();
         let log = EventLog::new_with_file(ctx, path.clone());
         log.push("session-1", Level::Info, "command: ls");
+        log.push("prod#42", Level::Info, "команда: echo hi");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("session-1"));
         assert!(text.contains("command: ls"));
         assert_eq!(log.file_path(), Some(&path));
+        let entries = log.snapshot();
+        assert_eq!(entries[1].session_id, Some(42));
+        assert_eq!(entries[1].command.as_deref(), Some("echo hi"));
+        assert!(!entries[1].date.is_empty());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

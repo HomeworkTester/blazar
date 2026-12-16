@@ -77,7 +77,7 @@ Blazar проверяет обновления сам. Настройка не �
 ## Ручное обновление
 
 ```bash
-TAG=v0.2.1   # укажите нужный тег
+TAG=v0.2.2   # укажите нужный тег
 
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu"
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu.sha256"
@@ -123,10 +123,10 @@ curl -fsSL https://raw.githubusercontent.com/HomeworkTester/blazar/release/VERSI
 ```bash
 # 1. Поднять версию в Cargo.toml, VERSION и CHANGELOG.md
 # 2. Закоммитить и протолкнуть main
-git tag -a v0.2.1 -m "Blazar 0.2.1"
-git push origin main v0.2.1
+git tag -a v0.2.2 -m "Blazar 0.2.2"
+git push origin main v0.2.2
 # 3. Обновить release-ветку на тот же коммит
-git branch -f release v0.2.1
+git branch -f release v0.2.2
 git push --force-with-lease origin release
 ```
 
@@ -136,5 +136,5 @@ git push --force-with-lease origin release
 
 - Проверяется только стабильный канал; pre-release-теги не поддерживаются (ожидается `vX.Y.Z`).
 - Контрольная сумма лежит в том же релизе GitHub и защищает от повреждения загрузки, но не заменяет подпись артефакта. Доверие к обновлению основано на HTTPS и доступе к аккаунту GitHub мейнтейнера.
-- Интервал 3 часа зашит в приложение и не настраивается в v0.2.1.
+- Интервал 3 часа зашит в приложение и не настраивается в v0.2.2.
 - Проверка не использует GitHub API с токеном: ограничение анонимных запросов действует на каждый запуск/проверку. При лимите API используется fallback через ветку `release` и URL тега.

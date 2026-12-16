@@ -124,10 +124,13 @@ mod tests {
             trigger_hits: 2,
         };
         let events = vec![EventEntry {
+            date: "2026-12-15".into(),
             time: "12:00:00".into(),
             session: "prod#1".into(),
+            session_id: Some(1),
             level: Level::Trigger,
             text: "matched".into(),
+            command: None,
         }];
         let screens = vec![(1u64, "screen contents".to_owned())];
         let target = dir.join("export");

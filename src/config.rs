@@ -16,13 +16,21 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# Конфигурация Blazar
 [general]
 # Пусто — используется $SHELL или /bin/bash.
 shell = ""
+# Размер шрифта терминалов по умолчанию.
 font_size = 14.0
+# Размер системных шрифтов интерфейса (заголовки, описания, кнопки).
+ui_font_size = 13.0
 scrollback = 10000
+# Максимум строк, сохраняемых в одном логе сессии.
+log_max_lines = 10000
 # Задержка перед вводом on_connect и запуском post_connect (мс).
 # Увеличьте для медленных соединений или входа по паролю.
 post_connect_delay_ms = 1200
-# Добавлять Host-алиасы из ~/.ssh/config в список запуска.
+# Добавлять Host-алиасы из ssh_config в список запуска.
+# Совместимый флаг: если ssh_config_path пуст, алиасы не добавляются.
 include_ssh_config = true
+# Путь к ssh_config. Пусто — Host-алиасы не добавляются.
+ssh_config_path = "~/.ssh/config"
 # Записывать весь вывод сессий в каталог данных (лог на каждую плитку,
 # имя файла — дата и время старта сессии). По умолчанию включено.
 record_by_default = true
@@ -32,9 +40,21 @@ show_events = false
 restore_workspace = true
 # Держать сессии в GNU screen, чтобы продолжать их после закрытия Blazar.
 persistent_sessions = false
+# Открывать окно развёрнутым на весь экран (не полноэкранный режим).
+start_maximized = true
+# Оверлей подсветки shell-команд в терминале (работает и в SSH).
+terminal_syntax_highlighting = true
+# Дашборд: период автообновления статусов, секунды.
+dashboard_refresh_secs = 15
+dashboard_show_latency = true
+dashboard_show_sessions = true
+dashboard_show_cpu = true
+dashboard_show_ram = true
+dashboard_show_memory = true
 
 [theme]
-name = "dark"
+# dracula | one-dark | nord | solarized-light | github-light
+name = "dracula"
 
 # --- Подключения ---------------------------------------------------------
 # kind = "ssh"   -> запускает ssh (использует ~/.ssh/config, ключи и агента)
@@ -81,8 +101,8 @@ kind = "local"
 # pre_disconnect = "echo закрываю $BLAZAR_PROFILE"
 # post_disconnect = "echo \"$BLAZAR_PROFILE завершён с кодом $BLAZAR_EXIT_CODE за $BLAZAR_DURATION_MS мс\""
 
-# --- Скрипты для хостов (дашборд) ---------------------------------------
-# Запускаются в новой вкладке на выбранном хосте.
+# --- Скрипты --------------------------------------------------------------
+# Запускаются в выбранном терминале или в новой вкладке на хосте с дашборда.
 #
 # [[scripts]]
 # name = "Проверка диска"
@@ -129,9 +149,25 @@ pub struct AppConfig {
 pub struct General {
     pub shell: String,
     pub font_size: f32,
+    /// Size of all proportional UI text (headings, labels, buttons).
+    pub ui_font_size: f32,
     pub scrollback: usize,
+    /// Maximum number of lines kept in a session recording.
+    pub log_max_lines: usize,
     pub post_connect_delay_ms: u64,
     pub include_ssh_config: bool,
+    /// Optional custom path to ssh_config. `None` means the legacy
+    /// `include_ssh_config` flag decides; `Some("")` disables aliases.
+    pub ssh_config_path: Option<String>,
+    /// Auto-refresh interval of the dashboard, seconds.
+    pub dashboard_refresh_secs: u64,
+    pub dashboard_show_latency: bool,
+    pub dashboard_show_sessions: bool,
+    pub dashboard_show_cpu: bool,
+    pub dashboard_show_ram: bool,
+    pub dashboard_show_memory: bool,
+    pub start_maximized: bool,
+    pub terminal_syntax_highlighting: bool,
     /// Write every session to a log file. On by default and can be disabled
     /// only explicitly in the settings.
     pub record_by_default: bool,
@@ -147,9 +183,20 @@ impl Default for General {
         Self {
             shell: String::new(),
             font_size: 14.0,
+            ui_font_size: 13.0,
             scrollback: 10_000,
+            log_max_lines: 10_000,
             post_connect_delay_ms: 1200,
             include_ssh_config: true,
+            ssh_config_path: None,
+            dashboard_refresh_secs: 15,
+            dashboard_show_latency: true,
+            dashboard_show_sessions: true,
+            dashboard_show_cpu: true,
+            dashboard_show_ram: true,
+            dashboard_show_memory: true,
+            start_maximized: true,
+            terminal_syntax_highlighting: true,
             record_by_default: true,
             show_events: false,
             restore_workspace: true,
@@ -167,7 +214,7 @@ pub struct ThemeConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            name: "dark".into(),
+            name: "dracula".into(),
         }
     }
 }
@@ -585,12 +632,23 @@ pub fn save_config(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Host aliases from ~/.ssh/config (wildcards and negations are skipped).
-pub fn ssh_config_aliases() -> Vec<String> {
-    let Some(home) = home_dir() else {
-        return Vec::new();
-    };
-    let path = home.join(".ssh").join("config");
+/// Effective path to ssh_config for the requested general settings.
+pub fn effective_ssh_config_path(general: &General) -> Option<PathBuf> {
+    if let Some(path) = general.ssh_config_path.as_deref() {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(expand_tilde(path));
+    }
+    if general.include_ssh_config {
+        home_dir().map(|home| home.join(".ssh").join("config"))
+    } else {
+        None
+    }
+}
+
+pub fn ssh_config_aliases_from(path: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -635,8 +693,8 @@ pub fn selectable_profiles(cfg: &AppConfig) -> Vec<Profile> {
     if !profiles.iter().any(|p| p.kind == ProfileKind::Local) {
         profiles.insert(0, Profile::local_default(&cfg.general));
     }
-    if cfg.general.include_ssh_config {
-        for alias in ssh_config_aliases() {
+    if let Some(path) = effective_ssh_config_path(&cfg.general) {
+        for alias in ssh_config_aliases_from(&path) {
             let exists = profiles
                 .iter()
                 .any(|p| p.kind == ProfileKind::Ssh && p.host == alias);
@@ -764,6 +822,18 @@ mod tests {
         let profiles = selectable_profiles(&cfg);
         assert_eq!(profiles[0].kind, ProfileKind::Local);
         assert_eq!(profiles[1].name, "Remote");
+    }
+
+    #[test]
+    fn ssh_config_path_controls_alias_import() {
+        let mut general = General::default();
+        assert!(effective_ssh_config_path(&general).is_some());
+        general.ssh_config_path = Some(String::new());
+        assert!(effective_ssh_config_path(&general).is_none());
+        general.ssh_config_path = Some("~/custom/ssh_config".into());
+        let path = effective_ssh_config_path(&general).unwrap();
+        assert!(path.ends_with("custom/ssh_config"));
+        assert!(!path.to_string_lossy().starts_with('~'));
     }
 
     #[test]

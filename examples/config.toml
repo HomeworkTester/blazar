@@ -7,9 +7,12 @@
 [general]
 shell = ""
 font_size = 14.0
+ui_font_size = 13.0
 scrollback = 10000
+log_max_lines = 10000
 post_connect_delay_ms = 1200
 include_ssh_config = true
+ssh_config_path = "~/.ssh/config"
 record_by_default = true
 show_events = false
 restore_workspace = true

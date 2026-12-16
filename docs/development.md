@@ -55,6 +55,10 @@ CI выполняет эти же проверки на Ubuntu 22.04.
 | `src/evidence.rs` | Экспорт записей, manifest и events.log. |
 | `src/events.rs` | Потокобезопасный журнал событий. |
 | `src/update.rs` | Проверка обновлений, скачивание, SHA-256, помощник замены бинарника. |
+| `src/editor.rs` | Многострочные редакторы: shell-команды с нумерацией строк, поля описаний. |
+| `src/shell.rs` | Токенизатор shell/bash и построение подсвеченного `LayoutJob`. |
+| `src/log.rs` | Очистка управляющих последовательностей и ограничение строк в логах. |
+| `src/metrics.rs` | Сбор CPU/памяти локально и по SSH для дашборда. |
 
 ## Поток завершения сессии
 
@@ -116,8 +120,11 @@ cargo test update -- --ignored
 | `BLAZAR_DEMO_PALETTE` | Открыть палитру. |
 | `BLAZAR_DEMO_MANAGER=connections\|keys` | Открыть менеджер. |
 | `BLAZAR_DEMO_DASHBOARD` | Открыть дашборд. |
-| `BLAZAR_DEMO_SETTINGS=general\|updates\|hotkeys\|scripts` | Открыть вкладку настроек. |
+| `BLAZAR_DEMO_SETTINGS=general\|terminal\|dashboard\|updates\|hotkeys\|scripts` | Открыть вкладку настроек или окно скриптов. |
 | `BLAZAR_DEMO_SESSIONS`, `BLAZAR_DEMO_DEPLOY` | Открыть сессии/мастер деплоя. |
+| `BLAZAR_DEMO_UNSAVED=host` | Открыть незарегистрированный SSH-хост (для проверки отметки «не сохранён»). |
+| `BLAZAR_DEMO_QUICK` | Открыть окно быстрого подключения. |
+| `BLAZAR_DEMO_OPEN_SAVED=id` | Открыть сохранённую вкладку по id из `saved_tabs.json`. |
 | `BLAZAR_NO_RESTORE`, `BLAZAR_RESTORE` | Управление восстановлением раскладки. |
 | `BLAZAR_NO_WORKSPACE` | Не писать `workspace.json`. |
 
@@ -155,9 +162,9 @@ export BLAZAR_DEMO_LAYOUT=2top1
 6. Переведите ветку `release` на тот же коммит.
 
 ```bash
-git tag -a v0.2.1 -m "Blazar 0.2.1"
-git push origin main v0.2.1
-git branch -f release v0.2.1
+git tag -a v0.2.2 -m "Blazar 0.2.2"
+git push origin main v0.2.2
+git branch -f release v0.2.2
 git push --force-with-lease origin release
 ```
 

@@ -41,35 +41,57 @@ Blazar хранит настройки и пользовательские су�
 [general]
 shell = ""
 font_size = 14.0
+ui_font_size = 13.0
 scrollback = 10000
+log_max_lines = 10000
 post_connect_delay_ms = 1200
 include_ssh_config = true
+ssh_config_path = "~/.ssh/config"
 record_by_default = true
 show_events = false
 restore_workspace = true
 persistent_sessions = false
+start_maximized = true
+terminal_syntax_highlighting = true
+dashboard_refresh_secs = 15
+dashboard_show_latency = true
+dashboard_show_sessions = true
+dashboard_show_cpu = true
+dashboard_show_ram = true
+dashboard_show_memory = true
 ```
 
 | Поле | По умолчанию | Описание |
 |---|---|---|
 | `shell` | `""` | Оболочка для локальных профилей. Пусто — `$SHELL`, затем `/bin/bash`. |
-| `font_size` | `14.0` | Размер шрифта терминала. |
+| `font_size` | `14.0` | Размер шрифта терминалов по умолчанию (отдельную панель можно менять Ctrl+колесом). |
+| `ui_font_size` | `13.0` | Размер системных шрифтов интерфейса. |
 | `scrollback` | `10000` | Количество строк истории на панель. |
+| `log_max_lines` | `10000` | Максимум строк в одном файле лога сессии. |
 | `post_connect_delay_ms` | `1200` | Задержка перед `post_connect` и `on_connect`, если для профиля не задана своя. |
-| `include_ssh_config` | `true` | Добавлять `Host`-алиасы из `~/.ssh/config` в список запуска. |
-| `record_by_default` | `true` | Писать ли сырой вывод каждой сессии по умолчанию. |
+| `include_ssh_config` | `true` | Совместимый флаг. При сохранении из UI синхронизируется с `ssh_config_path`. |
+| `ssh_config_path` | `"~/.ssh/config"` | Путь к ssh_config. Пусто — `Host`-алиасы не добавляются. |
+| `record_by_default` | `true` | Писать ли лог каждой сессии по умолчанию. |
 | `show_events` | `false` | Открывать панель событий при старте. |
 | `restore_workspace` | `true` | Восстанавливать вкладки и панели при следующем запуске. |
 | `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. |
+| `start_maximized` | `true` | Открывать окно развёрнутым на весь экран (не полноэкранный режим; системная панель и док остаются видны). |
+| `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды в терминале (работает и в SSH). |
+| `dashboard_refresh_secs` | `15` | Период автообновления статусов на дашборде. |
+| `dashboard_show_latency` | `true` | Показывать задержку сети на плитках хостов. |
+| `dashboard_show_sessions` | `true` | Показывать активные и сохранённые сессии. |
+| `dashboard_show_cpu` | `true` | Показывать загрузку CPU. |
+| `dashboard_show_ram` | `true` | Показывать использование RAM. |
+| `dashboard_show_memory` | `true` | Показывать свободную и общую память. |
 
 ## Тема
 
 ```toml
 [theme]
-name = "dark"   # dark | light
+name = "dracula"   # dracula | one-dark | nord | solarized-light | github-light
 ```
 
-Тема также переключается кнопкой на верхней панели. Переключение из UI сразу сохраняется в конфиг.
+Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord; светлые: Solarized Light, GitHub Light.
 
 ## Профили
 
@@ -150,7 +172,7 @@ post_disconnect = '...'
 
 Для screen-сессий при повторном подключении `pre_connect`/`on_connect` пропускаются. При отсоединении Blazar от screen `post_disconnect` не выполняется, пока сессия продолжает жить.
 
-## Скрипты для хостов
+## Скрипты
 
 ```toml
 [[scripts]]
@@ -163,9 +185,11 @@ command = "uptime"
 |---|---|
 | `name` | Название в дашборде и палитре. |
 | `description` | Подсказка. |
-| `command` | Shell-команда, вводимая в новую вкладку выбранного хоста. |
+| `command` | Shell-команда, вводимая в выбранный терминал или в новую вкладку на хосте. |
 
-Скрипты запускаются с дашборда на одном хосте, группе или выбранных хостах. Несколько выбранных скриптов идут по порядку.
+Скрипты запускаются из окна «Скрипты» в любую запущенную панель: откройте окно кнопкой «Скрипты» рядом с «События» или из меню, выберите терминал и отметьте нужные скрипты. Список скриптов по умолчанию свёрнут; раскрывайте отдельные строки для редактирования или используйте «Развернуть все».
+
+С дашборда скрипты запускаются на одном хосте, группе или выбранных хостах — для каждого хоста открывается новая вкладка. В обоих случаях несколько выбранных скриптов идут по порядку.
 
 ## Макросы
 
@@ -225,16 +249,22 @@ groups = ["production", "staging"]
 [general]
 shell = ""
 font_size = 14.0
+ui_font_size = 13.0
 scrollback = 10000
+log_max_lines = 10000
 post_connect_delay_ms = 1200
 include_ssh_config = true
+ssh_config_path = "~/.ssh/config"
 record_by_default = true
 show_events = false
 restore_workspace = true
 persistent_sessions = false
+start_maximized = true
+terminal_syntax_highlighting = true
+dashboard_refresh_secs = 15
 
 [theme]
-name = "dark"
+name = "dracula"
 
 [[profiles]]
 name = "Локальная оболочка"

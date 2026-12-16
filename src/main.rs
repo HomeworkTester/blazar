@@ -1,11 +1,15 @@
 mod app;
 mod config;
 mod design;
+mod editor;
 mod events;
 mod evidence;
 mod keys;
+mod log;
+mod metrics;
 mod script;
 mod session;
+mod shell;
 mod terminal;
 mod trigger;
 mod update;
@@ -63,6 +67,7 @@ fn main() -> eframe::Result {
             .with_title("Blazar")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([700.0, 400.0])
+            .with_decorations(false)
             .with_app_id("blazar"),
         ..Default::default()
     };

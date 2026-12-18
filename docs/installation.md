@@ -9,6 +9,7 @@ Blazar — один исполняемый файл. Он не требует д
 - `ssh` и `ssh-keygen` из пакета `openssh-client` — для SSH-подключений и работы с ключами.
 - `notify-send` из `libnotify-bin` — только для desktop-уведомлений триггеров.
 - GNU `screen` — только для опции «Сохранять сессии через screen».
+- `tic` из `ncurses-bin` — обязателен для прокрутки вывода screen-сессий: без него Blazar предупреждает в «Настройки → Терминал», что screen-scroll недоступен.
 - Rust stable (edition 2024) — только при сборке из исходников.
 
 Для запуска не нужны `-dev`-пакеты X11/Wayland: библиотеки подключаются во время работы. На обычном Ubuntu с графической сессией уже есть всё необходимое.
@@ -23,7 +24,7 @@ Blazar — один исполняемый файл. Он не требует д
 Установка в текущего пользователя:
 
 ```bash
-TAG=v0.2.2   # замените на нужный тег
+TAG=v0.3.0   # замените на нужный тег
 
 mkdir -p ~/.local/bin
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu"

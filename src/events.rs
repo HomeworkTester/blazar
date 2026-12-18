@@ -153,9 +153,125 @@ pub struct Runtime {
     pub events: Arc<EventLog>,
 }
 
+/// Parse one line of the shared events-*.log format:
+/// `YYYY-MM-DD HH:MM:SS [level] session: text`.
+pub fn parse_event_line(line: &str) -> Option<EventEntry> {
+    let (stamp, rest) = line.split_once(" [")?;
+    let (level, rest) = rest.split_once("] ")?;
+    let (session, text) = rest.split_once(": ")?;
+    let mut stamp_parts = stamp.split_whitespace();
+    let date = stamp_parts.next()?.to_owned();
+    let time = stamp_parts.next()?.to_owned();
+    let level = match level.trim() {
+        "инфо" => Level::Info,
+        "предупреждение" => Level::Warn,
+        "ошибка" => Level::Error,
+        "триггер" => Level::Trigger,
+        "хук" => Level::Hook,
+        _ => return None,
+    };
+    Some(EventEntry {
+        date,
+        time,
+        session: session.to_owned(),
+        session_id: session_id_from_label(session),
+        level,
+        text: text.to_owned(),
+        command: None,
+    })
+}
+
+/// Read every events-*.log in `dir` (oldest first), merging in-memory events
+/// and dropping exact duplicates. Used by evidence export so events from
+/// previous runs and other windows are not lost.
+pub fn collect_events(dir: &std::path::Path, current: &[EventEntry]) -> Vec<EventEntry> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("events-") && name.ends_with(".log"))
+        })
+        .collect();
+    files.sort();
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some(entry) = parse_event_line(line) else {
+                continue;
+            };
+            let key = (
+                entry.date.clone(),
+                entry.time.clone(),
+                entry.session.clone(),
+                entry.level.label(),
+                entry.text.clone(),
+            );
+            if seen.insert(key) {
+                entries.push(entry);
+            }
+        }
+    }
+    for entry in current {
+        let key = (
+            entry.date.clone(),
+            entry.time.clone(),
+            entry.session.clone(),
+            entry.level.label(),
+            entry.text.clone(),
+        );
+        if seen.insert(key) {
+            entries.push(entry.clone());
+        }
+    }
+    entries.sort_by(|left, right| {
+        (&left.date, &left.time)
+            .cmp(&(&right.date, &right.time))
+            .then_with(|| left.session.cmp(&right.session))
+    });
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collects_events_from_all_files_and_current_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazar-events-collect-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let first = EventLog::new_with_file(ctx.clone(), dir.join("events-2026-12-17.log"));
+        first.push("конфиг", Level::Error, "ошибка конфигурации");
+        let second = EventLog::new_with_file(ctx, dir.join("events-2026-12-18.log"));
+        second.push("prod#42", Level::Info, "команда: ls");
+        let current = vec![EventEntry {
+            date: "2026-12-18".into(),
+            time: "12:00:00".into(),
+            session: "окно".into(),
+            session_id: None,
+            level: Level::Info,
+            text: "окно запущено".into(),
+            command: None,
+        }];
+        let all = collect_events(&dir, &current);
+        assert!(all.iter().any(|e| e.text == "ошибка конфигурации"));
+        assert!(all.iter().any(|e| e.text == "команда: ls"));
+        assert!(all.iter().any(|e| e.text == "окно запущено"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn writes_events_to_shared_file() {

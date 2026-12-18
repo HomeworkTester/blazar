@@ -162,9 +162,9 @@ export BLAZAR_DEMO_LAYOUT=2top1
 6. Переведите ветку `release` на тот же коммит.
 
 ```bash
-git tag -a v0.2.2 -m "Blazar 0.2.2"
-git push origin main v0.2.2
-git branch -f release v0.2.2
+git tag -a v0.3.0 -m "Blazar 0.3.0"
+git push origin main v0.3.0
+git branch -f release v0.3.0
 git push --force-with-lease origin release
 ```
 

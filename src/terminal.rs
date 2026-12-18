@@ -1,6 +1,7 @@
 //! egui terminal widget: renders alacritty's grid and translates keyboard input.
 
-use crate::session::{Session, SessionListener};
+use crate::session::Session;
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
@@ -11,11 +12,232 @@ use egui::{
     Align2, Color32, Event, EventFilter, FontId, Key, Modifiers, Pos2, Rect, Stroke, StrokeKind,
     Vec2,
 };
+use regex::Regex;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 pub enum TermAction {
-    Input { session_id: u64, bytes: Vec<u8> },
-    Copy { session_id: u64 },
+    Input {
+        session_id: u64,
+        bytes: Vec<u8>,
+    },
+    Copy {
+        session_id: u64,
+    },
+    /// Paste that may need confirmation (multi-line or broadcast input).
+    Paste {
+        session_id: u64,
+        bytes: Vec<u8>,
+        multiline: bool,
+        lines: usize,
+    },
+}
+
+/// One search hit in the terminal grid, with every cell it covers.
+#[derive(Clone, Debug)]
+pub struct SearchMatch {
+    pub line: i32,
+    pub cells: Vec<(i32, usize)>,
+}
+
+/// Scrollback search state owned by the application and refreshed by the
+/// terminal widget while the search bar is open.
+#[derive(Clone, Debug, Default)]
+pub struct TermSearch {
+    pub session_id: Option<u64>,
+    pub query: String,
+    pub matches: Vec<SearchMatch>,
+    pub active: usize,
+    pub needs_focus: bool,
+    last_query: String,
+    last_run: f64,
+}
+
+impl TermSearch {
+    pub fn open(session_id: u64) -> Self {
+        Self {
+            session_id: Some(session_id),
+            needs_focus: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn refresh<L: alacritty_terminal::event::EventListener>(
+        &mut self,
+        term: &Term<L>,
+        now: f64,
+    ) {
+        if self.query == self.last_query && now - self.last_run < 0.4 {
+            return;
+        }
+        self.last_query = self.query.clone();
+        self.last_run = now;
+        // Full-screen applications (vim/htop/less) own the screen; parsing
+        // their grid as scrollback would both mislead and disturb navigation.
+        let alt_screen = term
+            .renderable_content()
+            .mode
+            .contains(TermMode::ALT_SCREEN);
+        self.matches = if self.query.is_empty() || alt_screen {
+            Vec::new()
+        } else {
+            find_matches(term, &self.query)
+        };
+        if self.matches.is_empty() {
+            self.active = 0;
+        } else {
+            self.active = self.active.min(self.matches.len() - 1);
+        }
+    }
+
+    pub fn active_line(&self) -> Option<i32> {
+        self.matches.get(self.active).map(|item| item.line)
+    }
+
+    pub fn next(&mut self, backwards: bool) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let len = self.matches.len();
+        self.active = if backwards {
+            (self.active + len - 1) % len
+        } else {
+            (self.active + 1) % len
+        };
+    }
+}
+
+fn find_matches<L: alacritty_terminal::event::EventListener>(
+    term: &Term<L>,
+    query: &str,
+) -> Vec<SearchMatch> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let grid = term.grid();
+    let columns = term.columns();
+    let first = grid.topmost_line().0;
+    let last = grid.bottommost_line().0;
+    type SearchRow = (Vec<(char, i32, usize)>, bool);
+    let mut rows: Vec<SearchRow> = Vec::new();
+    for line in first..=last {
+        let mut cells = Vec::new();
+        let mut wrapped = false;
+        for col in 0..columns {
+            let cell = &grid[Point::new(Line(line), Column(col))];
+            let flags = cell.flags;
+            if col + 1 == columns && flags.contains(Flags::WRAPLINE) {
+                wrapped = true;
+            }
+            if flags.contains(Flags::WIDE_CHAR_SPACER)
+                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            cells.push((cell.c, line, col));
+        }
+        rows.push((cells, wrapped));
+    }
+
+    // Join soft-wrapped rows into logical lines.
+    let mut logical: Vec<Vec<(char, i32, usize)>> = Vec::new();
+    let mut current: Vec<(char, i32, usize)> = Vec::new();
+    for (cells, wrapped) in rows {
+        current.extend(cells);
+        if !wrapped {
+            while current.last().is_some_and(|(ch, _, _)| *ch == ' ') {
+                current.pop();
+            }
+            logical.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+
+    let mut matches = Vec::new();
+    for line in logical {
+        let text: String = line.iter().map(|(ch, _, _)| *ch).collect();
+        let lower = text.to_lowercase();
+        let mut search_from = 0usize;
+        while let Some(offset) = lower[search_from..].find(&query_lower) {
+            let byte_start = search_from + offset;
+            let byte_end = byte_start + query_lower.len();
+            let char_start = text[..byte_start].chars().count();
+            let char_end = text[..byte_end].chars().count();
+            let cells: Vec<(i32, usize)> = line
+                .iter()
+                .skip(char_start)
+                .take(char_end.saturating_sub(char_start))
+                .map(|(_, row, col)| (*row, *col))
+                .collect();
+            if let Some(first) = cells.first() {
+                matches.push(SearchMatch {
+                    line: first.0,
+                    cells,
+                });
+            }
+            search_from = byte_end.max(byte_start + 1);
+            if search_from >= lower.len() {
+                break;
+            }
+        }
+    }
+    matches
+}
+
+/// Remove NUL and runaway escape bytes from pasted text. Newlines, tabs and
+/// carriage returns are preserved so multi-line commands can still be pasted
+/// after explicit confirmation.
+fn sanitize_paste(text: &str) -> String {
+    text.chars()
+        .filter(|ch| *ch != '\0' && *ch != '\x1b')
+        .collect()
+}
+
+/// Colors for Blazar's own output highlighting. They are intentionally
+/// separate from the terminal ANSI palette: programs keep their colors, while
+/// timestamps/levels/JSON tokens always pass WCAG AA (>=4.5:1) on the theme
+/// background.
+#[derive(Clone, Copy, Debug)]
+pub struct SyntaxTheme {
+    pub time: Color32,
+    pub debug: Color32,
+    pub info: Color32,
+    pub warn: Color32,
+    pub error: Color32,
+    pub key: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub url: Color32,
+    pub path: Color32,
+    pub bracket: Color32,
+    pub constant: Color32,
+    pub boolean: Color32,
+}
+
+fn syntax_for(name: &str) -> SyntaxTheme {
+    let palette = crate::design::Palette::for_theme(name);
+    SyntaxTheme {
+        time: palette.muted,
+        debug: palette.accent_text,
+        info: palette.success_text,
+        warn: palette.warn_text,
+        error: palette.danger_text,
+        key: palette.accent_text,
+        string: palette.warn_text,
+        number: palette.warn_text,
+        url: palette.accent_text,
+        path: palette.muted,
+        bracket: palette.accent_text,
+        constant: palette.muted,
+        boolean: palette.accent_text,
+    }
 }
 
 pub struct Theme {
@@ -23,6 +245,7 @@ pub struct Theme {
     pub fg: Color32,
     pub cursor: Color32,
     pub ansi: [Color32; 16],
+    pub syntax: SyntaxTheme,
 }
 
 impl Theme {
@@ -30,6 +253,7 @@ impl Theme {
         match crate::design::normalize_theme_name(name) {
             "one-dark" => Self::one_dark(),
             "nord" => Self::nord(),
+            "ubuntu" => Self::ubuntu(),
             "solarized-light" => Self::solarized_light(),
             "github-light" => Self::github_light(),
             _ => Self::dracula(),
@@ -38,6 +262,7 @@ impl Theme {
 
     pub fn dracula() -> Self {
         Self {
+            syntax: syntax_for("dracula"),
             bg: Color32::from_rgb(0x28, 0x2A, 0x36),
             fg: Color32::from_rgb(0xF8, 0xF8, 0xF2),
             cursor: Color32::from_rgb(0xF8, 0xF8, 0xF2),
@@ -64,6 +289,7 @@ impl Theme {
 
     pub fn one_dark() -> Self {
         Self {
+            syntax: syntax_for("one-dark"),
             bg: Color32::from_rgb(0x28, 0x2C, 0x34),
             fg: Color32::from_rgb(0xAB, 0xB2, 0xBF),
             cursor: Color32::from_rgb(0x52, 0x8B, 0xFF),
@@ -90,6 +316,7 @@ impl Theme {
 
     pub fn nord() -> Self {
         Self {
+            syntax: syntax_for("nord"),
             bg: Color32::from_rgb(0x2E, 0x34, 0x40),
             fg: Color32::from_rgb(0xD8, 0xDE, 0xE9),
             cursor: Color32::from_rgb(0xD8, 0xDE, 0xE9),
@@ -114,8 +341,38 @@ impl Theme {
         }
     }
 
+    /// Ubuntu GNOME Terminal defaults: aubergine background with the Tango
+    /// palette, white text and cursor.
+    pub fn ubuntu() -> Self {
+        Self {
+            syntax: syntax_for("ubuntu"),
+            bg: Color32::from_rgb(0x30, 0x0A, 0x24),
+            fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            cursor: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ansi: [
+                Color32::from_rgb(0x2E, 0x34, 0x36),
+                Color32::from_rgb(0xCC, 0x00, 0x00),
+                Color32::from_rgb(0x4E, 0x9A, 0x06),
+                Color32::from_rgb(0xC4, 0xA0, 0x00),
+                Color32::from_rgb(0x34, 0x65, 0xA4),
+                Color32::from_rgb(0x75, 0x50, 0x7B),
+                Color32::from_rgb(0x06, 0x98, 0x9A),
+                Color32::from_rgb(0xD3, 0xD7, 0xCF),
+                Color32::from_rgb(0x55, 0x57, 0x53),
+                Color32::from_rgb(0xEF, 0x29, 0x29),
+                Color32::from_rgb(0x8A, 0xE2, 0x34),
+                Color32::from_rgb(0xFC, 0xE9, 0x4F),
+                Color32::from_rgb(0x72, 0x9F, 0xCF),
+                Color32::from_rgb(0xAD, 0x7F, 0xA8),
+                Color32::from_rgb(0x34, 0xE2, 0xE2),
+                Color32::from_rgb(0xEE, 0xEE, 0xEC),
+            ],
+        }
+    }
+
     pub fn solarized_light() -> Self {
         Self {
+            syntax: syntax_for("solarized-light"),
             bg: Color32::from_rgb(0xFD, 0xF6, 0xE3),
             fg: Color32::from_rgb(0x65, 0x7B, 0x83),
             cursor: Color32::from_rgb(0x58, 0x6E, 0x75),
@@ -142,6 +399,7 @@ impl Theme {
 
     pub fn github_light() -> Self {
         Self {
+            syntax: syntax_for("github-light"),
             bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             fg: Color32::from_rgb(0x1F, 0x23, 0x28),
             cursor: Color32::from_rgb(0x09, 0x69, 0xDA),
@@ -461,10 +719,10 @@ fn bracketed_paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
-/// Heuristic shell-input highlighting. The shell itself may already color the
-/// command (zsh-syntax-highlighting); in that case non-default cells are left
-/// alone. This overlay makes command highlighting work for plain bash and for
-/// SSH sessions where the remote shell has no highlighting configured.
+/// Heuristic shell-input and log highlighting. The shell itself may already
+/// color the command (zsh-syntax-highlighting); in that case non-default cells
+/// are left alone. This overlay makes highlighting work for plain bash and for
+/// SSH sessions where the remote shell has no syntax highlighting configured.
 /// Command text is often white/gray (default foreground, ANSI white or the
 /// prompt's leftover color). Treat any neutral grayscale color as plain text
 /// for syntax highlighting, while preserving colors already applied by the
@@ -475,30 +733,260 @@ fn is_plain_command_color(color: Color32) -> bool {
     max - min <= 32
 }
 
-fn input_highlight_cells(
-    term: &Term<SessionListener>,
+/// One character of a visible logical line: character, row, column, and whether
+/// the cell still has its default/plain color (so the overlay may recolor it).
+type HighlightCell = (char, usize, usize, bool);
+
+static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?(?:[a-zA-Zµ]+)?\b").expect("valid number regex")
+});
+static BRACKET_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[[A-Za-z][A-Za-z0-9 _.@:/-]{0,79}\]").expect("valid bracket tag regex")
+});
+static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\b").expect("valid time regex")
+});
+static TIMESTAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?)?\b")
+        .expect("valid timestamp regex")
+});
+static LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\b")
+        .expect("valid level regex")
+});
+static CONSTANT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9_]{2,}\b").expect("valid constant regex"));
+static FILE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:[\w.-]+/)*[\w.-]+\.(?:go|py|java|kt|kts|rs|js|jsx|ts|tsx|rb|php|cs|c|cc|cpp|h|hpp|sh|sql|lua|swift|scala|groovy|vue|svelte|mjs|cjs|json|yaml|yml|toml|xml|conf):\d+\b")
+        .expect("valid file:line regex")
+});
+static LOGGER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\b")
+        .expect("valid logger regex")
+});
+static KEY_VALUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_.-]*)=").expect("valid key=value regex"));
+static BOOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:true|false|null|None|True|False|nil)\b").expect("valid boolean regex")
+});
+static IPV4_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("valid IPv4 regex"));
+static URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>]+"#).expect("valid URL regex"));
+static DOUBLE_STRING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid double-quoted string regex"));
+static SINGLE_STRING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"'(?:[^'\\]|\\.)*'").expect("valid single-quoted string regex"));
+
+fn char_index_at(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn apply_highlight_range(
+    line: &[HighlightCell],
+    char_start: usize,
+    char_end: usize,
+    color: Color32,
+    result: &mut HashMap<(usize, usize), Color32>,
+) {
+    for &(ch, row, col, eligible) in line.iter().take(char_end).skip(char_start) {
+        if eligible && ch != ' ' {
+            result.insert((row, col), color);
+        }
+    }
+}
+
+fn apply_regex_matches(
+    regex: &Regex,
+    text: &str,
+    line: &[HighlightCell],
+    color: Color32,
+    result: &mut HashMap<(usize, usize), Color32>,
+) {
+    for matched in regex.find_iter(text) {
+        apply_highlight_range(
+            line,
+            char_index_at(text, matched.start()),
+            char_index_at(text, matched.end()),
+            color,
+            result,
+        );
+    }
+}
+
+fn apply_string_matches(
+    regex: &Regex,
+    text: &str,
+    line: &[HighlightCell],
+    theme: &Theme,
+    result: &mut HashMap<(usize, usize), Color32>,
+    skip_word_adjacent: bool,
+) {
+    for matched in regex.find_iter(text) {
+        if skip_word_adjacent {
+            let previous = text[..matched.start()].chars().next_back();
+            let next = text[matched.end()..].chars().next();
+            if previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                || next.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            {
+                continue;
+            }
+        }
+        let is_key = text[matched.end()..].trim_start().starts_with(':');
+        apply_highlight_range(
+            line,
+            char_index_at(text, matched.start()),
+            char_index_at(text, matched.end()),
+            if is_key {
+                theme.syntax.key
+            } else {
+                theme.syntax.string
+            },
+            result,
+        );
+    }
+}
+
+fn level_color(level: &str, theme: &Theme) -> Color32 {
+    match level {
+        "TRACE" | "DEBUG" => theme.syntax.debug,
+        "INFO" => theme.syntax.info,
+        "WARN" | "WARNING" => theme.syntax.warn,
+        "ERROR" | "FATAL" | "CRITICAL" => theme.syntax.error,
+        _ => theme.fg,
+    }
+}
+
+/// Generic token highlighting for terminal output. It does not depend on one
+/// log format: timestamps and levels can be anywhere in the line, and JSON /
+/// Python dicts, `file:line` sources, `key=value`, IPs, URLs and quoted strings
+/// are colored too. Only plain cells are touched, so colors emitted by the
+/// program itself (including ANSI-colored levels) are preserved.
+fn highlight_output_line(
+    text: &str,
+    line: &[HighlightCell],
+    theme: &Theme,
+    result: &mut HashMap<(usize, usize), Color32>,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+
+    // Broad tokens first, then more specific ones so dates, IPs and URLs
+    // override the numbers they contain.
+    apply_regex_matches(&NUMBER_RE, text, line, theme.syntax.number, result);
+    apply_regex_matches(&BRACKET_TAG_RE, text, line, theme.syntax.bracket, result);
+    apply_regex_matches(&TIME_RE, text, line, theme.syntax.time, result);
+    apply_regex_matches(&TIMESTAMP_RE, text, line, theme.syntax.time, result);
+    apply_regex_matches(&CONSTANT_RE, text, line, theme.syntax.constant, result);
+    for matched in LEVEL_RE.find_iter(text) {
+        apply_highlight_range(
+            line,
+            char_index_at(text, matched.start()),
+            char_index_at(text, matched.end()),
+            level_color(matched.as_str(), theme),
+            result,
+        );
+    }
+    apply_regex_matches(&FILE_LINE_RE, text, line, theme.syntax.path, result);
+    for matched in LOGGER_RE.find_iter(text) {
+        if matched.as_str().chars().any(char::is_uppercase) {
+            apply_highlight_range(
+                line,
+                char_index_at(text, matched.start()),
+                char_index_at(text, matched.end()),
+                theme.syntax.path,
+                result,
+            );
+        }
+    }
+    for captures in KEY_VALUE_RE.captures_iter(text) {
+        if let Some(key) = captures.get(1) {
+            apply_highlight_range(
+                line,
+                char_index_at(text, key.start()),
+                char_index_at(text, key.end()),
+                theme.syntax.key,
+                result,
+            );
+        }
+    }
+    apply_regex_matches(&BOOL_RE, text, line, theme.syntax.boolean, result);
+    apply_regex_matches(&IPV4_RE, text, line, theme.syntax.url, result);
+    apply_regex_matches(&URL_RE, text, line, theme.syntax.url, result);
+
+    // Strings go last: quoted text must not be recolored as timestamps,
+    // levels, identifiers or numbers inside it. A string immediately followed
+    // by ':' is a JSON / Python dict key.
+    apply_string_matches(&DOUBLE_STRING_RE, text, line, theme, result, false);
+    apply_string_matches(&SINGLE_STRING_RE, text, line, theme, result, true);
+}
+
+/// A prefix before a prompt marker that already looks like log/structured data
+/// must not be treated as a shell prompt. This keeps log lines that happen to
+/// contain "$ " from being parsed as commands.
+fn looks_like_log_prefix(prefix: &str) -> bool {
+    TIMESTAMP_RE.is_match(prefix)
+        || LEVEL_RE.is_match(prefix)
+        || prefix.contains('{')
+        || ((prefix.contains('"') || prefix.contains('\'')) && prefix.contains(':'))
+}
+
+fn inside_quotes(text: &str, char_index: usize) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.chars().enumerate() {
+        if index >= char_index {
+            break;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => {}
+        }
+    }
+    quote.is_some()
+}
+
+fn input_highlight_cells<L: alacritty_terminal::event::EventListener>(
+    term: &Term<L>,
     theme: &Theme,
     rows: usize,
     columns: usize,
+    highlight_commands: bool,
+    highlight_output: bool,
 ) -> HashMap<(usize, usize), Color32> {
     let mut result = HashMap::new();
     let content = term.renderable_content();
     let alt_screen = content.mode.contains(TermMode::ALT_SCREEN);
     let display_offset = content.display_offset;
     let mut screen: Vec<Vec<(char, usize, bool)>> = vec![Vec::new(); rows];
+    let mut wrapped = vec![false; rows];
     for indexed in content.display_iter {
         let row = indexed.point.line.0 + display_offset as i32;
         if row < 0 || row as usize >= rows {
             continue;
         }
+        let col = indexed.point.column.0;
+        if col >= columns {
+            continue;
+        }
         let flags = indexed.cell.flags;
+        if col == columns - 1 && flags.contains(Flags::WRAPLINE) {
+            wrapped[row as usize] = true;
+        }
         if flags.contains(Flags::WIDE_CHAR_SPACER)
             || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
         {
-            continue;
-        }
-        let col = indexed.point.column.0;
-        if col >= columns {
             continue;
         }
         let fg = resolve_color(indexed.cell.fg, content.colors, theme);
@@ -512,62 +1000,93 @@ fn input_highlight_cells(
         screen[row as usize].push((indexed.cell.c, col, eligible));
     }
 
-    // GNU screen/tmux run the remote shell inside the alternate screen. If
-    // the cursor is sitting on a shell prompt there, keep highlighting. For
-    // real full-screen apps (nano, vim, less, htop) the cursor is inside their
-    // own UI and we leave their colors alone.
-    if alt_screen {
-        let cursor_row = content.cursor.point.line.0 + display_offset as i32;
-        let shell_visible = cursor_row >= 0 && (cursor_row as usize) < rows && {
-            let raw: String = screen[cursor_row as usize]
-                .iter()
-                .map(|(ch, _, _)| *ch)
-                .collect();
-            crate::shell::prompt_command_start(&raw).is_some()
+    // GNU screen/tmux run the remote shell inside the alternate screen. If the
+    // cursor is sitting on a shell prompt there, command highlighting is safe.
+    // Full-screen applications (nano, vim, less, htop) are never repainted:
+    // their own colors are kept untouched, including log-looking output.
+    let commands_allowed = highlight_commands
+        && if alt_screen {
+            let cursor_row = content.cursor.point.line.0 + display_offset as i32;
+            cursor_row >= 0 && (cursor_row as usize) < rows && {
+                let raw: String = screen[cursor_row as usize]
+                    .iter()
+                    .map(|(ch, _, _)| *ch)
+                    .collect();
+                crate::shell::prompt_command_start(&raw).is_some()
+            }
+        } else {
+            true
         };
-        if !shell_visible {
-            return result;
+
+    // Join wrapped rows back into logical lines. This lets a long command or a
+    // long log record keep highlighting across the terminal's soft wraps.
+    let mut logical_lines: Vec<Vec<HighlightCell>> = Vec::new();
+    let mut current: Vec<HighlightCell> = Vec::new();
+    for (row, cells) in screen.iter().enumerate() {
+        if row > 0 && !wrapped[row - 1] && !current.is_empty() {
+            logical_lines.push(std::mem::take(&mut current));
+        }
+        let mut end = cells.len();
+        if !wrapped[row] {
+            while end > 0 && cells[end - 1].0 == ' ' {
+                end -= 1;
+            }
+        }
+        for &(ch, col, eligible) in &cells[..end] {
+            current.push((ch, row, col, eligible));
         }
     }
+    if !current.is_empty() {
+        logical_lines.push(current);
+    }
 
-    // Highlight commands after every prompt marker, not only the current
-    // input line. This keeps executed commands colored in the visible history
-    // (including plain bash over SSH, where the remote shell has no syntax
-    // highlighting of its own).
-    for (row, cells) in screen.iter_mut().enumerate() {
-        while cells.last().is_some_and(|(ch, _, _)| *ch == ' ') {
-            cells.pop();
-        }
-        if cells.is_empty() {
-            continue;
-        }
-        let text: String = cells.iter().map(|(ch, _, _)| *ch).collect();
-        let Some(start) = crate::shell::prompt_command_start(&text) else {
-            continue;
-        };
-        let command: String = text.chars().skip(start).collect();
-        if command.trim().is_empty() {
-            continue;
-        }
-        let command_chars: Vec<char> = command.chars().collect();
-        for token in crate::shell::tokens(&command) {
-            let Some(color) = token.kind.terminal_color(theme) else {
-                continue;
-            };
-            for char_index in token.start..token.end {
-                let Some(ch) = command_chars.get(char_index) else {
-                    continue;
-                };
-                if *ch == ' ' || *ch == '\n' {
-                    continue;
-                }
-                let whole_index = start + char_index;
-                if let Some((_, col, eligible)) = cells.get(whole_index)
-                    && *eligible
-                {
-                    result.insert((row, *col), color);
+    for line in &logical_lines {
+        let text: String = line.iter().map(|cell| cell.0).collect();
+        let prompt_start = crate::shell::prompt_command_start(&text);
+        let is_command = commands_allowed
+            && prompt_start.is_some_and(|start| {
+                let prefix: String = text.chars().take(start).collect();
+                !looks_like_log_prefix(&prefix) && !inside_quotes(&text, start)
+            });
+
+        if is_command {
+            // Highlight commands after every prompt marker, not only the
+            // current input line. This keeps executed commands colored in the
+            // visible history (including plain bash over SSH, where the remote
+            // shell has no syntax highlighting of its own).
+            if let Some(start) = prompt_start {
+                let command: String = text.chars().skip(start).collect();
+                if !command.trim().is_empty() {
+                    let command_chars: Vec<char> = command.chars().collect();
+                    for token in crate::shell::tokens(&command) {
+                        let Some(color) = token.kind.terminal_color(theme) else {
+                            continue;
+                        };
+                        for char_index in token.start..token.end {
+                            let Some(ch) = command_chars.get(char_index) else {
+                                continue;
+                            };
+                            if *ch == ' ' || *ch == '\n' {
+                                continue;
+                            }
+                            let whole_index = start + char_index;
+                            if let Some(&(_, row, col, eligible)) = line.get(whole_index)
+                                && eligible
+                            {
+                                result.insert((row, col), color);
+                            }
+                        }
+                    }
                 }
             }
+            continue;
+        }
+
+        // Everything else is output: logs, docker output, JSON, Python dicts,
+        // command results. Generic token highlighting works for any format,
+        // but alternate-screen applications are left exactly as they draw.
+        if highlight_output && !alt_screen {
+            highlight_output_line(&text, line, theme, &mut result);
         }
     }
     result
@@ -581,6 +1100,8 @@ pub fn show_terminal(
     theme: &Theme,
     font_size: f32,
     syntax_highlighting: bool,
+    output_highlighting: bool,
+    search: Option<&mut TermSearch>,
     focus_target: &mut Option<u64>,
     actions: &mut Vec<TermAction>,
     accept_input: bool,
@@ -641,11 +1162,40 @@ pub fn show_terminal(
         let cursor = content.cursor;
         mode = content.mode;
         let selection = content.selection;
-        let input_highlights = if syntax_highlighting {
-            input_highlight_cells(&term, theme, rows, columns)
+        let input_highlights = if syntax_highlighting || output_highlighting {
+            input_highlight_cells(
+                &term,
+                theme,
+                rows,
+                columns,
+                syntax_highlighting,
+                output_highlighting,
+            )
         } else {
             HashMap::new()
         };
+
+        let alt_screen = content.mode.contains(TermMode::ALT_SCREEN);
+        let mut search_highlights: HashMap<(usize, usize), bool> = HashMap::new();
+        if let Some(search) = search
+            && search.session_id == Some(session.id)
+            && !alt_screen
+        {
+            {
+                // Refresh is a no-op unless the query changed or enough time
+                // passed, so typing stays responsive on large scrollbacks.
+                search.refresh(&term, ui.input(|input| input.time));
+                for (index, found) in search.matches.iter().enumerate() {
+                    let active = index == search.active;
+                    for &(line, col) in &found.cells {
+                        let visible_row = line + display_offset as i32;
+                        if visible_row >= 0 && visible_row < rows as i32 {
+                            search_highlights.insert((visible_row as usize, col), active);
+                        }
+                    }
+                }
+            }
+        }
 
         let cursor_color = resolve_color(Color::Named(NamedColor::Cursor), colors, theme);
         let mut cursor_char = ' ';
@@ -681,6 +1231,14 @@ pub fn show_terminal(
             }
             if let Some(color) = input_highlights.get(&(row, col)) {
                 fg = *color;
+            }
+            if let Some(active) = search_highlights.get(&(row, col)) {
+                if *active {
+                    bg = theme.syntax.warn;
+                    fg = theme.bg;
+                } else {
+                    bg = mix(theme.syntax.warn, theme.bg, 0.55);
+                }
             }
 
             if indexed.point == cursor.point {
@@ -880,7 +1438,21 @@ pub fn show_terminal(
                         Some(text.as_bytes().to_vec())
                     }
                 }
-                Event::Paste(text) => Some(bracketed_paste(text, mode)),
+                Event::Paste(text) => {
+                    let clean = sanitize_paste(text);
+                    let multiline = clean.contains('\n') || clean.contains('\r');
+                    let lines = clean.lines().count().max(1);
+                    let data = bracketed_paste(&clean, mode);
+                    if !data.is_empty() {
+                        actions.push(TermAction::Paste {
+                            session_id: session.id,
+                            bytes: data,
+                            multiline,
+                            lines,
+                        });
+                    }
+                    continue;
+                }
                 Event::Copy => Some(vec![0x03]),
                 Event::Cut => Some(vec![0x18]),
                 Event::Key {
@@ -960,6 +1532,247 @@ pub fn show_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::term::Config as TermConfig;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    struct TestDims {
+        columns: usize,
+        screen_lines: usize,
+    }
+
+    impl Dimensions for TestDims {
+        fn total_lines(&self) -> usize {
+            self.screen_lines
+        }
+
+        fn screen_lines(&self) -> usize {
+            self.screen_lines
+        }
+
+        fn columns(&self) -> usize {
+            self.columns
+        }
+    }
+
+    fn test_term(columns: usize, screen_lines: usize) -> Term<VoidListener> {
+        Term::new(
+            TermConfig {
+                scrolling_history: 0,
+                ..Default::default()
+            },
+            &TestDims {
+                columns,
+                screen_lines,
+            },
+            VoidListener,
+        )
+    }
+
+    fn feed(term: &mut Term<VoidListener>, text: &str) {
+        let mut parser: Processor = Processor::new();
+        parser.advance(term, text.as_bytes());
+    }
+
+    #[test]
+    fn highlights_remote_bash_command() {
+        let theme = Theme::dracula();
+        let prompt = "iot-user@iot-user:~/iot$ ";
+        let plain = format!("{prompt}tail -f /storage/a.log");
+        let mut term = test_term(80, 24);
+        feed(
+            &mut term,
+            "\x1b[01;32miot-user@iot-user\x1b[00m:\x1b[01;34m~/iot\x1b[00m$ tail -f /storage/a.log",
+        );
+        let cells = input_highlight_cells(&term, &theme, 24, 80, true, true);
+        let start = crate::shell::prompt_command_start(&plain).unwrap();
+        assert_eq!(cells.get(&(0, start)), Some(&theme.ansi[2]));
+        assert_eq!(cells.get(&(0, start + 5)), Some(&theme.ansi[6]));
+        assert_eq!(
+            cells.get(&(0, plain.find("/storage").unwrap())),
+            Some(&theme.ansi[4])
+        );
+    }
+
+    #[test]
+    fn highlights_command_after_soft_wrap() {
+        let theme = Theme::dracula();
+        let columns = 40;
+        let prompt = "iot-user@iot-user:~/iot$ ";
+        let long_path = "/storage/iot/core/var/log/eltex-sc/2/server.log";
+        let plain = format!("{prompt}echo {long_path}");
+        let mut term = test_term(columns, 24);
+        feed(&mut term, &plain);
+        let cells = input_highlight_cells(&term, &theme, 24, columns, true, true);
+        let index = plain.find(long_path).unwrap();
+        assert_eq!(
+            cells.get(&(index / columns, index % columns)),
+            Some(&theme.ansi[4])
+        );
+    }
+
+    #[test]
+    fn highlights_log_levels_and_tokens() {
+        let theme = Theme::dracula();
+        let text = "2026-12-16 04:19:44.993 [olapserviceTaskScheduler-1] DEBUG HazelcastLockProvider.tryLock:156 lock - already locked";
+        let mut term = test_term(140, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 140, true, true);
+        assert_eq!(cells.get(&(0, 0)), Some(&theme.syntax.time));
+        assert_eq!(
+            cells.get(&(0, text.find("DEBUG").unwrap())),
+            Some(&theme.syntax.debug)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("olapserviceTaskScheduler-1").unwrap())),
+            Some(&theme.syntax.bracket)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("HazelcastLockProvider").unwrap())),
+            Some(&theme.syntax.path)
+        );
+        assert_eq!(cells.get(&(0, text.find("already").unwrap())), None);
+    }
+
+    #[test]
+    fn highlights_log_after_soft_wrap() {
+        let theme = Theme::dracula();
+        let columns = 40;
+        let text = "2026-12-16 04:19:44.993 [olapserviceTaskScheduler-1] DEBUG HazelcastLockProvider.tryLock:156 lock - already locked";
+        let mut term = test_term(columns, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, columns, true, true);
+        let index = text.find("DEBUG").unwrap();
+        assert_eq!(
+            cells.get(&(index / columns, index % columns)),
+            Some(&theme.syntax.debug)
+        );
+    }
+
+    #[test]
+    fn alternate_screen_is_not_recolored() {
+        let theme = Theme::dracula();
+        let text = "2026-12-16 04:19:44.993 [olapserviceTaskScheduler-1] DEBUG HazelcastLockProvider.tryLock:156 lock - already locked";
+        let mut term = test_term(140, 24);
+        feed(&mut term, "\x1b[?1049h\x1b[2J\x1b[H");
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 140, true, true);
+        assert!(
+            cells.is_empty(),
+            "alternate-screen apps keep their own colors"
+        );
+    }
+
+    #[test]
+    fn highlights_go_gateway_log() {
+        let theme = Theme::dracula();
+        let text = "2026-12-16 04:34:44.929 INFO egress/proxy.go:67 egress connection {\"remote_addr\": \"10.0.1.198:50398\", \"outcome\": \"denied\"}";
+        let mut term = test_term(180, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 180, true, true);
+        assert_eq!(cells.get(&(0, 0)), Some(&theme.syntax.time));
+        assert_eq!(
+            cells.get(&(0, text.find("INFO").unwrap())),
+            Some(&theme.syntax.info)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("egress/proxy.go").unwrap())),
+            Some(&theme.syntax.path)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("\"outcome\"").unwrap())),
+            Some(&theme.syntax.key)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("\"denied\"").unwrap() + 1)),
+            Some(&theme.syntax.string)
+        );
+    }
+
+    #[test]
+    fn highlights_warning_first_log() {
+        let theme = Theme::dracula();
+        let text = "WARNING 2026-12-16 04:35:50 [RUNTIME_CONFIG] Registration/heartbeat failed: code=UNIMPLEMENTED";
+        let mut term = test_term(160, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 160, true, true);
+        assert_eq!(cells.get(&(0, 0)), Some(&theme.syntax.warn));
+        assert_eq!(
+            cells.get(&(0, text.find("2026-12-16").unwrap())),
+            Some(&theme.syntax.time)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("[RUNTIME_CONFIG]").unwrap())),
+            Some(&theme.syntax.bracket)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("RUNTIME_CONFIG").unwrap())),
+            Some(&theme.syntax.constant)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("code").unwrap())),
+            Some(&theme.syntax.key)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("UNIMPLEMENTED").unwrap())),
+            Some(&theme.syntax.constant)
+        );
+    }
+
+    #[test]
+    fn highlights_python_dict_dump() {
+        let theme = Theme::dracula();
+        let text = r"{'state': 'ok', 'count': 3}";
+        let mut term = test_term(80, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 80, true, true);
+        assert_eq!(
+            cells.get(&(0, text.find("'state'").unwrap())),
+            Some(&theme.syntax.key)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("'ok'").unwrap() + 1)),
+            Some(&theme.syntax.string)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("'count'").unwrap())),
+            Some(&theme.syntax.key)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find('3').unwrap())),
+            Some(&theme.syntax.number)
+        );
+    }
+
+    #[test]
+    fn log_with_dollar_inside_is_not_a_command() {
+        let theme = Theme::dracula();
+        let text = r"{'price': '$ 5'}";
+        let mut term = test_term(80, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 80, true, true);
+        assert_eq!(
+            cells.get(&(0, text.find("'price'").unwrap())),
+            Some(&theme.syntax.key)
+        );
+        assert_eq!(
+            cells.get(&(0, text.find("'$ 5'").unwrap() + 1)),
+            Some(&theme.syntax.string)
+        );
+    }
+
+    #[test]
+    fn plain_output_is_not_highlighted() {
+        let theme = Theme::dracula();
+        let mut term = test_term(80, 24);
+        feed(
+            &mut term,
+            "plain program output without a prompt or log level",
+        );
+        let cells = input_highlight_cells(&term, &theme, 24, 80, true, true);
+        assert!(cells.is_empty());
+    }
 
     #[test]
     fn maps_enter_tab_and_backspace() {
@@ -1033,5 +1846,95 @@ mod tests {
             bracketed_paste("hi", TermMode::BRACKETED_PASTE),
             b"\x1b[200~hi\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn ubuntu_theme_uses_aubergine_tango_palette() {
+        let theme = Theme::by_name("ubuntu");
+        assert_eq!(theme.bg, Color32::from_rgb(0x30, 0x0A, 0x24));
+        assert_eq!(theme.fg, Color32::WHITE);
+        assert_eq!(theme.cursor, Color32::WHITE);
+        assert_eq!(theme.ansi[1], Color32::from_rgb(0xCC, 0x00, 0x00));
+        assert_eq!(theme.ansi[6], Color32::from_rgb(0x06, 0x98, 0x9A));
+        assert_eq!(theme.ansi[10], Color32::from_rgb(0x8A, 0xE2, 0x34));
+    }
+
+    fn luminance(color: Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast(left: Color32, right: Color32) -> f32 {
+        let a = luminance(left);
+        let b = luminance(right);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn syntax_tokens_meet_wcag_aa_on_every_theme() {
+        for (name, _, _) in crate::design::THEMES {
+            let theme = Theme::by_name(name);
+            for color in [
+                theme.syntax.time,
+                theme.syntax.debug,
+                theme.syntax.info,
+                theme.syntax.warn,
+                theme.syntax.error,
+                theme.syntax.key,
+                theme.syntax.string,
+                theme.syntax.number,
+                theme.syntax.url,
+                theme.syntax.path,
+                theme.syntax.bracket,
+                theme.syntax.constant,
+                theme.syntax.boolean,
+            ] {
+                let ratio = contrast(color, theme.bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: syntax color {color:?} has contrast {ratio:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_highlighting_can_be_disabled_separately() {
+        let theme = Theme::dracula();
+        let text = "2026-12-16 04:19:44.993 DEBUG lock - already locked";
+        let mut term = test_term(120, 24);
+        feed(&mut term, text);
+        let cells = input_highlight_cells(&term, &theme, 24, 120, false, false);
+        assert!(cells.is_empty());
+        let commands = input_highlight_cells(&term, &theme, 24, 120, true, false);
+        assert!(commands.is_empty(), "plain log line is not a command");
+    }
+
+    #[test]
+    fn search_finds_matches_in_scrollback() {
+        let theme = Theme::dracula();
+        let mut term = test_term(80, 5);
+        feed(&mut term, "alpha needlex\r\nbeta\r\ngamma needle\r\n");
+        let mut search = TermSearch {
+            session_id: Some(1),
+            query: "needle".into(),
+            ..Default::default()
+        };
+        search.refresh(&term, 1.0);
+        assert_eq!(search.matches.len(), 2);
+        assert_eq!(search.active, 0);
+        search.next(false);
+        assert_eq!(search.active, 1);
+        search.next(true);
+        assert_eq!(search.active, 0);
+        // Silence unused variable warning for theme in this test.
+        let _ = theme;
     }
 }

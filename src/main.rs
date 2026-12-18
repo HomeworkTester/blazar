@@ -66,7 +66,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Blazar")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([700.0, 400.0])
+            .with_min_inner_size([960.0, 600.0])
             .with_decorations(false)
             .with_app_id("blazar"),
         ..Default::default()

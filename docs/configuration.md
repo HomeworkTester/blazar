@@ -32,7 +32,7 @@ Blazar хранит настройки и пользовательские су�
 - `groups`, `scripts`, `macros`, `triggers` и `profiles` — ключи верхнего уровня. В TOML они должны идти **до первой таблицы** (`[general]`, `[theme]`, `[[profiles]]`).
 - Строки в одинарных кавычках (`'...'`) — literal strings: `\n` внутри них остаётся двумя символами и удобен для `printf`, regex и shell-сниппетов. В двойных кавычках `\n` станет переводом строки.
 - Неизвестные поля игнорируются десериализатором; опечатка в имени необязательного поля может остаться незамеченной.
-- При ошибке разбора Blazar показывает событие с текстом ошибки и запускается с конфигурацией по умолчанию. Проверяйте панель «События».
+- При ошибке разбора Blazar показывает диалог с путём, текстом ошибки и timestamp-резервной копией (`config.toml.broken-...`), запускается с настройками по умолчанию и блокирует запись конфигурации из UI до подтверждения. Те же правила действуют для `secrets.toml`, `workspace.json`, `saved_tabs.json` и `sessions.json`.
 - Менеджеры сохраняют файл целиком. Комментарии в `config.toml` при сохранении из интерфейса теряются; перед сохранением остаётся `config.toml.bak`. Если комментарии важны, правьте файл вручную.
 
 ## Общие настройки
@@ -53,6 +53,14 @@ restore_workspace = true
 persistent_sessions = false
 start_maximized = true
 terminal_syntax_highlighting = true
+output_syntax_highlighting = true
+paste_guard = true
+script_timeout_secs = 60
+notify_on_finish = false
+notify_on_finish_secs = 10
+update_check_enabled = true
+terminal_font_family = ""
+key_bindings = {}
 dashboard_refresh_secs = 15
 dashboard_show_latency = true
 dashboard_show_sessions = true
@@ -65,7 +73,7 @@ dashboard_show_memory = true
 |---|---|---|
 | `shell` | `""` | Оболочка для локальных профилей. Пусто — `$SHELL`, затем `/bin/bash`. |
 | `font_size` | `14.0` | Размер шрифта терминалов по умолчанию (отдельную панель можно менять Ctrl+колесом). |
-| `ui_font_size` | `13.0` | Размер системных шрифтов интерфейса. |
+| `ui_font_size` | `13.0` | Размер системных шрифтов интерфейса (поддерживаемый диапазон 11–18). |
 | `scrollback` | `10000` | Количество строк истории на панель. |
 | `log_max_lines` | `10000` | Максимум строк в одном файле лога сессии. |
 | `post_connect_delay_ms` | `1200` | Задержка перед `post_connect` и `on_connect`, если для профиля не задана своя. |
@@ -74,9 +82,17 @@ dashboard_show_memory = true
 | `record_by_default` | `true` | Писать ли лог каждой сессии по умолчанию. |
 | `show_events` | `false` | Открывать панель событий при старте. |
 | `restore_workspace` | `true` | Восстанавливать вкладки и панели при следующем запуске. |
-| `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. |
+| `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. Screen-клиент отключает alternate screen, поэтому вывод остаётся в scrollback Blazar. |
 | `start_maximized` | `true` | Открывать окно развёрнутым на весь экран (не полноэкранный режим; системная панель и док остаются видны). |
-| `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды в терминале (работает и в SSH). |
+| `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды в терминале; работает локально, в SSH и внутри GNU `screen`. |
+| `output_syntax_highlighting` | `true` | Отдельная подсветка вывода и логов (время, уровни, теги, JSON, числа, `key=value`, IP/URL и др.); в полноэкранных приложениях не применяется. |
+| `paste_guard` | `true` | Подтверждать многострочную вставку и вставку при включённом синхронном вводе. |
+| `script_timeout_secs` | `60` | Таймаут одного скрипта в групповом прогоне. |
+| `notify_on_finish` | `false` | Уведомлять `notify-send` о завершении долгой команды в неактивной панели. |
+| `notify_on_finish_secs` | `10` | Порог длительности для уведомления. |
+| `update_check_enabled` | `true` | Автоматически проверять обновления; при `false` сеть не используется до ручной проверки. |
+| `terminal_font_family` | `""` | Путь к `.ttf`/`.otf` или имя установленного моноширинного семейства; пусто — встроенный шрифт. |
+| `key_bindings` | `{}` | Ремап горячих клавиш: действие → сочетание, например `new_tab = "Ctrl+Shift+T"` (действия: `new_tab`, `close_tab`, `next_tab`, `prev_tab`, `palette`, `dashboard`, `settings`, `manager`, `keys`, `sessions`, `export`, `broadcast`, `search`, `split_four`). |
 | `dashboard_refresh_secs` | `15` | Период автообновления статусов на дашборде. |
 | `dashboard_show_latency` | `true` | Показывать задержку сети на плитках хостов. |
 | `dashboard_show_sessions` | `true` | Показывать активные и сохранённые сессии. |
@@ -88,10 +104,10 @@ dashboard_show_memory = true
 
 ```toml
 [theme]
-name = "dracula"   # dracula | one-dark | nord | solarized-light | github-light
+name = "dracula"   # dracula | one-dark | nord | ubuntu | solarized-light | github-light
 ```
 
-Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord; светлые: Solarized Light, GitHub Light.
+Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord, Ubuntu; светлые: Solarized Light, GitHub Light. Тема Ubuntu повторяет оформление терминала Ubuntu: фон `#300A24`, палитра Tango, оранжевый акцент Yaru, плоские кнопки заголовка, круглые кнопки управления окном и оранжевая линия у активной вкладки.
 
 ## Профили
 
@@ -172,6 +188,10 @@ post_disconnect = '...'
 
 Для screen-сессий при повторном подключении `pre_connect`/`on_connect` пропускаются. При отсоединении Blazar от screen `post_disconnect` не выполняется, пока сессия продолжает жить.
 
+Blazar запускает screen с terminfo без alternate screen, чтобы история вывода оставалась в scrollback терминала и листалась колесом мыши.
+
+Поле `id` Blazar добавляет каждому профилю автоматически при первом запуске; оно используется в `workspace.json`, `saved_tabs.json` и `sessions.json`, чтобы переименование профиля не ломало восстановление. Если профиль удалён, его панель не подменяется локальной оболочкой.
+
 ## Скрипты
 
 ```toml
@@ -189,7 +209,7 @@ command = "uptime"
 
 Скрипты запускаются из окна «Скрипты» в любую запущенную панель: откройте окно кнопкой «Скрипты» рядом с «События» или из меню, выберите терминал и отметьте нужные скрипты. Список скриптов по умолчанию свёрнут; раскрывайте отдельные строки для редактирования или используйте «Развернуть все».
 
-С дашборда скрипты запускаются на одном хосте, группе или выбранных хостах — для каждого хоста открывается новая вкладка. В обоих случаях несколько выбранных скриптов идут по порядку.
+С дашборда скрипты запускаются на одном хосте, группе или выбранных хостах — открывается сводная таблица результатов «хост × скрипт» (exit code, длительность, таймаут, лог), вкладка на хост не открывается. Параллелизм ограничен 8 задачами; результаты можно сохранить в JSON. В окне «Скрипты» команды по-прежнему можно отправить в выбранный терминал по порядку.
 
 ## Макросы
 
@@ -261,6 +281,14 @@ restore_workspace = true
 persistent_sessions = false
 start_maximized = true
 terminal_syntax_highlighting = true
+output_syntax_highlighting = true
+paste_guard = true
+script_timeout_secs = 60
+notify_on_finish = false
+notify_on_finish_secs = 10
+update_check_enabled = true
+terminal_font_family = ""
+key_bindings = {}
 dashboard_refresh_secs = 15
 
 [theme]

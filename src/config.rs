@@ -44,6 +44,24 @@ persistent_sessions = false
 start_maximized = true
 # Оверлей подсветки shell-команд в терминале (работает и в SSH).
 terminal_syntax_highlighting = true
+# Универсальная подсветка вывода команд и логов (отдельно от команд).
+output_syntax_highlighting = true
+# Подтверждать многострочную вставку и вставку при широковещательном вводе.
+paste_guard = true
+# Таймаут одного скрипта при групповом прогоне, секунды.
+script_timeout_secs = 60
+# Уведомлять о завершении долгой команды в неактивной панели.
+notify_on_finish = false
+# Порог длительности для уведомления, секунды.
+notify_on_finish_secs = 10
+# Проверять обновления автоматически (ручная проверка остаётся доступной).
+update_check_enabled = true
+# Моноширинный шрифт терминала и редактора. Пусто — встроенный моноширинный.
+terminal_font_family = ""
+# Ремап горячих клавиш: действие = последовательность вида "Ctrl+Shift+T".
+# Действия: new_tab, close_tab, next_tab, prev_tab, palette, dashboard,
+# settings, manager, keys, sessions, export, broadcast, search, split_four.
+key_bindings = {}
 # Дашборд: период автообновления статусов, секунды.
 dashboard_refresh_secs = 15
 dashboard_show_latency = true
@@ -53,7 +71,7 @@ dashboard_show_ram = true
 dashboard_show_memory = true
 
 [theme]
-# dracula | one-dark | nord | solarized-light | github-light
+# dracula | one-dark | nord | ubuntu | solarized-light | github-light
 name = "dracula"
 
 # --- Подключения ---------------------------------------------------------
@@ -144,7 +162,7 @@ pub struct AppConfig {
     pub triggers: Vec<TriggerConfig>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
     pub shell: String,
@@ -168,6 +186,21 @@ pub struct General {
     pub dashboard_show_memory: bool,
     pub start_maximized: bool,
     pub terminal_syntax_highlighting: bool,
+    /// Universal highlighting of command output and logs.
+    pub output_syntax_highlighting: bool,
+    /// Confirm multi-line pastes and pastes while broadcast input is active.
+    pub paste_guard: bool,
+    /// Timeout of one script in a group run, seconds.
+    pub script_timeout_secs: u64,
+    /// Desktop notification when a long command finishes in an inactive pane.
+    pub notify_on_finish: bool,
+    pub notify_on_finish_secs: u64,
+    /// Automatic update checks; manual check is always available.
+    pub update_check_enabled: bool,
+    /// Monospace family for terminals and the editor. Empty uses the bundle default.
+    pub terminal_font_family: String,
+    /// Optional key remapping: action name -> shortcut like "Ctrl+Shift+T".
+    pub key_bindings: BTreeMap<String, String>,
     /// Write every session to a log file. On by default and can be disabled
     /// only explicitly in the settings.
     pub record_by_default: bool,
@@ -197,6 +230,14 @@ impl Default for General {
             dashboard_show_memory: true,
             start_maximized: true,
             terminal_syntax_highlighting: true,
+            output_syntax_highlighting: true,
+            paste_guard: true,
+            script_timeout_secs: 60,
+            notify_on_finish: false,
+            notify_on_finish_secs: 10,
+            update_check_enabled: true,
+            terminal_font_family: String::new(),
+            key_bindings: BTreeMap::new(),
             record_by_default: true,
             show_events: false,
             restore_workspace: true,
@@ -248,7 +289,7 @@ pub enum AuthMode {
 }
 
 /// A custom command that can be run on one or several hosts from the dashboard.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScriptConfig {
     pub name: String,
@@ -281,6 +322,10 @@ impl Hooks {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    /// Stable identifier used by workspace.json, saved_tabs.json and
+    /// sessions.json. Missing in 0.2.x configs and generated on load.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub kind: ProfileKind,
     /// SSH alias or hostname. Ignored for local profiles.
@@ -315,6 +360,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: "Локальная оболочка".into(),
             kind: ProfileKind::Local,
             host: String::new(),
@@ -423,11 +469,49 @@ impl Default for TriggerConfig {
     }
 }
 
+/// Deterministic fallback id for configs written before profile ids existed.
+fn derived_profile_id(profile: &Profile, salt: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(profile.name.as_bytes());
+    hasher.update([0]);
+    hasher.update(profile.kind.as_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(profile.host.as_bytes());
+    hasher.update([0]);
+    hasher.update(salt.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("p-{hex}")
+}
+
+/// Fill missing profile ids and make sure ids are unique. Ids are stable for
+/// existing profiles, so workspace/saved tabs/session history keep pointing
+/// at the same connection after a rename.
+pub fn ensure_profile_ids(cfg: &mut AppConfig) {
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..cfg.profiles.len() {
+        if !cfg.profiles[index].id.is_empty() && seen.insert(cfg.profiles[index].id.clone()) {
+            continue;
+        }
+        let mut salt = 0usize;
+        let candidate = loop {
+            let candidate = derived_profile_id(&cfg.profiles[index], salt);
+            if seen.insert(candidate.clone()) {
+                break candidate;
+            }
+            salt += 1;
+        };
+        cfg.profiles[index].id = candidate;
+    }
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Create/ensure a directory is private to the current user.
+/// Create/ensure a directory is private to the current user. Only applies to
+/// Blazar-owned directories: never call it for a directory chosen by the user.
 pub fn harden_dir(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     #[cfg(unix)]
@@ -435,6 +519,21 @@ pub fn harden_dir(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     }
+}
+
+/// Create a directory if it does not exist and make only a newly created
+/// directory private. Existing user directories keep their permissions.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(true)
 }
 
 /// Atomically write a private (0600) file: temp file is created with the
@@ -494,47 +593,124 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-/// Load config; on a missing file, write the annotated default config.
-/// Returns warnings instead of failing so the UI can show them.
-pub fn load_config(dir: &Path) -> (AppConfig, Vec<String>) {
-    let mut warnings = Vec::new();
+/// A configuration problem that must stay visible to the user. `blocking`
+/// means the file could not be parsed and the UI must not overwrite it until
+/// the user explicitly confirms working with defaults.
+#[derive(Clone, Debug)]
+pub struct ConfigIssue {
+    pub path: PathBuf,
+    pub message: String,
+    pub backup: Option<PathBuf>,
+    pub blocking: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConfigLoadReport {
+    pub cfg: AppConfig,
+    pub issues: Vec<ConfigIssue>,
+}
+
+impl ConfigLoadReport {
+    pub fn blocking_issue(&self) -> Option<&ConfigIssue> {
+        self.issues.iter().find(|issue| issue.blocking)
+    }
+}
+
+/// Copy a broken file aside with a timestamp before anything can overwrite it.
+pub fn timestamped_backup(path: &Path, tag: &str) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = path.with_file_name(format!("{name}.{tag}-{stamp}"));
+    std::fs::copy(path, &backup).ok().map(|_| backup)
+}
+
+fn read_config_file(path: &Path, issues: &mut Vec<ConfigIssue>) -> Option<AppConfig> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match toml::from_str::<AppConfig>(&text) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                let backup = timestamped_backup(path, "broken");
+                issues.push(ConfigIssue {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "Ошибка разбора конфигурации {}: {err}\nФайл не будет перезаписан, пока вы не подтвердите работу с настройками по умолчанию.",
+                        path.display()
+                    ),
+                    backup,
+                    blocking: true,
+                });
+                None
+            }
+        },
+        Err(err) => {
+            let backup = timestamped_backup(path, "broken");
+            issues.push(ConfigIssue {
+                path: path.to_path_buf(),
+                message: format!("Не удалось прочитать {}: {err}", path.display()),
+                backup,
+                blocking: true,
+            });
+            None
+        }
+    }
+}
+
+/// Load config and return a structured report. On a missing file the
+/// annotated default config is written.
+pub fn load_config_report(dir: &Path) -> ConfigLoadReport {
+    let mut issues = Vec::new();
     let path = dir.join("config.toml");
-    let mut cfg = if !path.exists() {
+    let cfg = if !path.exists() {
         if let Err(err) = std::fs::create_dir_all(dir) {
-            warnings.push(format!("Не удалось создать {}: {err}", dir.display()));
+            issues.push(ConfigIssue {
+                path: dir.to_path_buf(),
+                message: format!("Не удалось создать {}: {err}", dir.display()),
+                backup: None,
+                blocking: false,
+            });
         }
         if let Err(err) = std::fs::write(&path, DEFAULT_CONFIG_TOML) {
-            warnings.push(format!("Не удалось записать {}: {err}", path.display()));
+            issues.push(ConfigIssue {
+                path: path.clone(),
+                message: format!("Не удалось записать {}: {err}", path.display()),
+                backup: None,
+                blocking: false,
+            });
         }
         match toml::from_str::<AppConfig>(DEFAULT_CONFIG_TOML) {
             Ok(cfg) => cfg,
             Err(err) => {
-                warnings.push(format!(
-                    "Не удалось разобрать конфигурацию по умолчанию: {err}"
-                ));
+                issues.push(ConfigIssue {
+                    path: path.clone(),
+                    message: format!("Не удалось разобрать конфигурацию по умолчанию: {err}"),
+                    backup: None,
+                    blocking: true,
+                });
                 AppConfig::default()
             }
         }
     } else {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<AppConfig>(&text) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Ошибка разбора конфигурации {}: {err}",
-                        path.display()
-                    ));
-                    AppConfig::default()
-                }
-            },
-            Err(err) => {
-                warnings.push(format!("Не удалось прочитать {}: {err}", path.display()));
-                AppConfig::default()
-            }
-        }
+        read_config_file(&path, &mut issues).unwrap_or_default()
     };
-    apply_secrets(&mut cfg, dir, &mut warnings);
-    (cfg, warnings)
+    let mut cfg = cfg;
+    let secret_issues = apply_secrets_report(&mut cfg, dir);
+    issues.extend(secret_issues);
+    ensure_profile_ids(&mut cfg);
+    ConfigLoadReport { cfg, issues }
+}
+
+/// Backwards-compatible wrapper: load config and flatten issues to warnings.
+pub fn load_config(dir: &Path) -> (AppConfig, Vec<String>) {
+    let report = load_config_report(dir);
+    let warnings = report
+        .issues
+        .iter()
+        .map(|issue| issue.message.clone())
+        .collect();
+    (report.cfg, warnings)
 }
 
 const SECRETS_FILE: &str = "secrets.toml";
@@ -546,10 +722,10 @@ struct SecretsFile {
 }
 
 /// Merge passwords from `secrets.toml` into profiles by name.
-fn apply_secrets(cfg: &mut AppConfig, dir: &Path, warnings: &mut Vec<String>) {
+fn apply_secrets_report(cfg: &mut AppConfig, dir: &Path) -> Vec<ConfigIssue> {
     let path = dir.join(SECRETS_FILE);
     if !path.exists() {
-        return;
+        return Vec::new();
     }
     match std::fs::read_to_string(&path)
         .map_err(|err| format!("Не удалось прочитать {}: {err}", path.display()))
@@ -563,8 +739,17 @@ fn apply_secrets(cfg: &mut AppConfig, dir: &Path, warnings: &mut Vec<String>) {
                     profile.password = Some(password.clone());
                 }
             }
+            Vec::new()
         }
-        Err(err) => warnings.push(err),
+        Err(message) => {
+            let backup = timestamped_backup(&path, "broken");
+            vec![ConfigIssue {
+                path,
+                message,
+                backup,
+                blocking: true,
+            }]
+        }
     }
 }
 
@@ -606,9 +791,43 @@ fn write_secrets(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Modification time of config.toml, used to detect edits from another window.
+pub fn config_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir.join("config.toml"))
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+/// Result of a guarded config save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// The file changed on disk since it was loaded; nothing was written.
+    Conflict,
+}
+
 /// Write the whole config back to `dir/config.toml`, keeping one backup.
 /// UI edits rewrite the file without the original comments.
 pub fn save_config(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    save_config_inner(dir, cfg)
+}
+
+/// Save only if config.toml still has the modification time observed when it
+/// was loaded/last saved. Prevents two Blazar windows from silently
+/// overwriting each other's edits.
+pub fn save_config_checked(
+    dir: &Path,
+    cfg: &AppConfig,
+    expected_mtime: Option<std::time::SystemTime>,
+) -> Result<SaveOutcome, String> {
+    if expected_mtime.is_some() && config_mtime(dir) != expected_mtime {
+        return Ok(SaveOutcome::Conflict);
+    }
+    save_config_inner(dir, cfg)?;
+    Ok(SaveOutcome::Saved)
+}
+
+fn save_config_inner(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|err| format!("Не удалось создать {}: {err}", dir.display()))?;
     let path = dir.join("config.toml");
@@ -693,6 +912,12 @@ pub fn selectable_profiles(cfg: &AppConfig) -> Vec<Profile> {
     if !profiles.iter().any(|p| p.kind == ProfileKind::Local) {
         profiles.insert(0, Profile::local_default(&cfg.general));
     }
+    let mut cfg_for_ids = AppConfig {
+        profiles: profiles.clone(),
+        ..Default::default()
+    };
+    ensure_profile_ids(&mut cfg_for_ids);
+    profiles = cfg_for_ids.profiles;
     if let Some(path) = effective_ssh_config_path(&cfg.general) {
         for alias in ssh_config_aliases_from(&path) {
             let exists = profiles
@@ -841,6 +1066,84 @@ mod tests {
         let expanded = expand_tilde("~/x");
         assert!(expanded.ends_with("x"));
         assert!(!expanded.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_and_reported() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazar-broken-config-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "profiles = [ this is not toml").unwrap();
+        let report = load_config_report(&dir);
+        assert!(report.blocking_issue().is_some());
+        assert!(!report.issues.is_empty());
+        let backup = report.issues[0].backup.clone().expect("broken file backup");
+        assert!(backup.exists(), "timestamped backup must exist");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "profiles = [ this is not toml"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_ids_are_stable_unique_and_filled() {
+        let mut cfg = AppConfig {
+            profiles: vec![
+                Profile {
+                    name: "prod".into(),
+                    kind: ProfileKind::Ssh,
+                    host: "prod".into(),
+                    ..Default::default()
+                },
+                Profile {
+                    name: "prod".into(),
+                    kind: ProfileKind::Ssh,
+                    host: "prod".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        ensure_profile_ids(&mut cfg);
+        let first = cfg.profiles[0].id.clone();
+        assert!(!first.is_empty());
+        assert_ne!(cfg.profiles[0].id, cfg.profiles[1].id);
+        ensure_profile_ids(&mut cfg);
+        assert_eq!(cfg.profiles[0].id, first);
+        let renamed = cfg.profiles[0].clone();
+        let mut cfg2 = AppConfig {
+            profiles: vec![renamed],
+            ..Default::default()
+        };
+        ensure_profile_ids(&mut cfg2);
+        assert_eq!(cfg2.profiles[0].id, first);
+    }
+
+    #[test]
+    fn save_conflict_does_not_overwrite_another_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazar-conflict-test-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = AppConfig::default();
+        save_config(&dir, &cfg).unwrap();
+        let observed = config_mtime(&dir);
+        // Another window changes the file.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut other = cfg.clone();
+        other.theme.name = "nord".into();
+        save_config(&dir, &other).unwrap();
+        let outcome = save_config_checked(&dir, &cfg, observed).unwrap();
+        assert_eq!(outcome, SaveOutcome::Conflict);
+        let (loaded, _) = load_config(&dir);
+        assert_eq!(loaded.theme.name, "nord");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

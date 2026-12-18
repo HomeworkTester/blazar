@@ -12,6 +12,7 @@ use alacritty_terminal::vte::ansi::Processor;
 use chrono::{DateTime, Local};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -245,6 +246,13 @@ impl CommandCapture {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvidenceEntry {
     pub session_id: u64,
+    /// Human-readable state, especially for entries left without `ended`
+    /// after a crash or a detached screen session.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Stable profile id (0.3.0+); older entries only have the profile name.
+    #[serde(default)]
+    pub profile_id: Option<String>,
     pub title: String,
     pub profile: String,
     pub kind: String,
@@ -279,6 +287,8 @@ pub struct Session {
     pub detached: Arc<AtomicBool>,
     pub trigger_hits: Arc<AtomicUsize>,
     pub hooks: Hooks,
+    /// True while this pane is the focused/active pane in its window.
+    pub active: Arc<AtomicBool>,
     pub rt: Runtime,
     title_slot: Arc<Mutex<Option<String>>>,
     command_capture: Mutex<CommandCapture>,
@@ -348,6 +358,64 @@ pub(crate) fn command_spec(
     }
 }
 
+/// TERM name for the GNU screen client. Its terminfo entry is based on
+/// xterm-256color but has smcup/rmcup removed, so screen does not switch the
+/// outer terminal to the alternate screen. That keeps screen's output in
+/// Blazar's normal scrollback, and the mouse wheel can scroll it.
+const SCREEN_TERM: &str = "xterm-256color-blazar";
+
+fn screen_terminfo_dir(data_dir: &Path) -> Option<PathBuf> {
+    let dir = data_dir.join("terminfo");
+    let entry = dir.join("x").join(SCREEN_TERM);
+    if entry.is_file() {
+        return Some(dir);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let source = data_dir.join(format!("{SCREEN_TERM}.ti"));
+    if let Err(err) = std::fs::write(&source, include_str!("../assets/xterm-256color-blazar.ti")) {
+        log::warn!(
+            "cannot write screen terminfo source {}: {err}",
+            source.display()
+        );
+        return None;
+    }
+    match std::process::Command::new("tic")
+        .args(["-x", "-o"])
+        .arg(&dir)
+        .arg(&source)
+        .output()
+    {
+        Ok(output) if output.status.success() && entry.is_file() => Some(dir),
+        Ok(output) => {
+            log::warn!(
+                "cannot compile screen terminfo with tic: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!("cannot run tic for screen terminfo: {err}");
+            None
+        }
+    }
+}
+
+fn screen_terminfo_dirs(terminfo_dir: &Path) -> Option<std::ffi::OsString> {
+    let mut dirs = vec![terminfo_dir.to_path_buf()];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".terminfo"));
+    }
+    for dir in [
+        "/etc/terminfo",
+        "/lib/terminfo",
+        "/usr/share/terminfo",
+        "/usr/lib/terminfo",
+    ] {
+        dirs.push(PathBuf::from(dir));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn build_command(
     profile: &Profile,
     cfg: &AppConfig,
@@ -392,6 +460,38 @@ fn build_command(
         cmd.cwd(cwd);
     }
     Ok(cmd)
+}
+
+fn screen_dir() -> PathBuf {
+    let fallback = std::env::temp_dir().join(format!(
+        "blazar-screen-{}",
+        std::env::var("USER").unwrap_or_else(|_| "user".to_owned())
+    ));
+    let mut dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| PathBuf::from(dir).join("blazar-screen"))
+        .unwrap_or_else(|| fallback.clone());
+    if std::fs::create_dir_all(&dir).is_err() {
+        dir = fallback;
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+/// Check whether a named GNU screen server is alive. Used before "Продолжить"
+/// so a missing session is reported instead of silently creating a new shell.
+pub fn screen_session_exists_named(screen_name: &str) -> bool {
+    screen_session_exists(&screen_dir(), screen_name)
+}
+
+/// Whether screen-scroll is fully available: GNU screen plus a compiled
+/// terminfo entry without the alternate screen.
+pub fn screen_scroll_ready(data_dir: &Path) -> bool {
+    screen_available() && screen_terminfo_dir(data_dir).is_some()
 }
 
 fn screen_session_exists(screen_dir: &Path, screen_name: &str) -> bool {
@@ -498,6 +598,9 @@ fn spawn_waiter(
     trigger_hits: Arc<AtomicUsize>,
     done: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    notify_on_finish: bool,
+    notify_after_secs: u64,
 ) {
     thread::spawn(move || {
         let result = child.wait();
@@ -505,8 +608,8 @@ fn spawn_waiter(
             Ok(exit) => (exit.exit_code(), exit.signal().map(str::to_owned)),
             Err(err) => {
                 let _ = rt.events;
-                eprintln!("blazar: wait failed: {err}");
-                (1, Some(format!("wait failed: {err}")))
+                eprintln!("blazar: ошибка ожидания процесса: {err}");
+                (1, Some(format!("ошибка ожидания процесса: {err}")))
             }
         };
         *lock_or_recover(&status) = SessionStatus::Exited {
@@ -555,6 +658,22 @@ fn spawn_waiter(
                     duration_ms
                 ),
             );
+        }
+
+        if !was_detached
+            && notify_on_finish
+            && duration_ms >= notify_after_secs.saturating_mul(1000)
+            && !active.load(Ordering::SeqCst)
+        {
+            let minutes = duration_ms / 60_000;
+            let message = format!("{} завершена за {} мин", env.profile, minutes.max(1));
+            let _ = std::process::Command::new("notify-send")
+                .args(["Blazar", &message])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            rt.events.push(&label, Level::Info, message);
         }
 
         if !was_detached && let Some(path) = meta_path {
@@ -712,18 +831,22 @@ fn visible_command(line: &str) -> Option<String> {
     Some(command.to_owned())
 }
 
-/// True only when the target host already has an entry in known_hosts. The
-/// saved password (askpass) is used only for known hosts; first connections
-/// are confirmed interactively in the terminal, so a new host key is never
-/// trusted silently.
-pub(crate) fn host_key_known(profile: &Profile) -> bool {
-    if profile.host.trim().is_empty() {
-        return false;
+/// Resolve hostname/port from ssh_config once per host. `ssh -G` is expensive
+/// at 100+ hosts every refresh cycle, so cache the result for the process.
+pub(crate) fn ssh_config_host_port(host: &str) -> (String, u16) {
+    type Cache = Mutex<HashMap<String, (String, u16)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = host.trim().to_owned();
+    if let Ok(guard) = cache.lock()
+        && let Some(found) = guard.get(&key)
+    {
+        return found.clone();
     }
-    let mut hostname = profile.host.trim().to_owned();
-    let mut port = profile.port.unwrap_or(22);
+    let mut hostname = key.clone();
+    let mut port = 22u16;
     if let Ok(output) = std::process::Command::new("ssh")
-        .args(["-G", profile.host.trim()])
+        .args(["-G", host.trim()])
         .output()
         && output.status.success()
     {
@@ -735,13 +858,30 @@ pub(crate) fn host_key_known(profile: &Profile) -> bool {
                     hostname = value.to_owned();
                 }
             }
-            if profile.port.is_none()
-                && let Some(value) = line.strip_prefix("port ")
+            if let Some(value) = line.strip_prefix("port ")
                 && let Ok(parsed) = value.trim().parse::<u16>()
             {
                 port = parsed;
             }
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (hostname.clone(), port));
+    }
+    (hostname, port)
+}
+
+/// True only when the target host already has an entry in known_hosts. The
+/// saved password (askpass) is used only for known hosts; first connections
+/// are confirmed interactively in the terminal, so a new host key is never
+/// trusted silently.
+pub(crate) fn host_key_known(profile: &Profile) -> bool {
+    if profile.host.trim().is_empty() {
+        return false;
+    }
+    let (hostname, mut port) = ssh_config_host_port(profile.host.trim());
+    if let Some(explicit) = profile.port {
+        port = explicit;
     }
     let target = if port == 22 {
         hostname
@@ -763,29 +903,51 @@ pub(crate) fn host_key_known(profile: &Profile) -> bool {
 /// environment of the ssh child process.
 pub(crate) fn ensure_askpass_helper(
     data_dir: &Path,
-    id: u64,
+    _id: u64,
     profile_name: &str,
 ) -> Result<PathBuf, String> {
     let dir = data_dir.join("runtime");
     std::fs::create_dir_all(&dir)
-        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    let path = dir.join(format!("askpass-{}-{id}.sh", std::process::id()));
-    let exe =
-        std::env::current_exe().map_err(|err| format!("cannot locate Blazar executable: {err}"))?;
+        .map_err(|err| format!("не удалось создать {}: {err}", dir.display()))?;
+    // One helper per profile instead of one per metrics refresh: the old
+    // implementation left hundreds of files in runtime/ per hour.
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(profile_name.as_bytes());
+    let digest = hasher.finalize();
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("askpass-{hash}.sh"));
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("не удалось найти исполняемый файл Blazar: {err}"))?;
     let script = format!(
         "#!/bin/sh\nexec {} --askpass {} \"$1\"\n",
         crate::keys::shell_quote(&exe.to_string_lossy()),
         crate::keys::shell_quote(profile_name)
     );
     std::fs::write(&path, script)
-        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        .map_err(|err| format!("не удалось записать {}: {err}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|err| format!("cannot chmod {}: {err}", path.display()))?;
+            .map_err(|err| format!("не удалось изменить права {}: {err}", path.display()))?;
     }
     Ok(path)
+}
+
+/// Remove old askpass helpers on startup. They are recreated on demand.
+pub fn cleanup_askpass_helpers(data_dir: &Path) {
+    let dir = data_dir.join("runtime");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("askpass-") && name.ends_with(".sh") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 impl Session {
@@ -847,28 +1009,13 @@ impl Session {
         let screen_dir = if screen_name.is_some() {
             // Unix socket paths are limited to ~108 bytes, so use the short
             // per-user runtime directory rather than the data directory.
-            let fallback = std::env::temp_dir().join(format!(
-                "blazar-screen-{}",
-                std::env::var("USER").unwrap_or_else(|_| "user".to_owned())
-            ));
-            let mut dir = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|dir| PathBuf::from(dir).join("blazar-screen"))
-                .unwrap_or_else(|| fallback.clone());
-            let _ = data_dir;
-            if std::fs::create_dir_all(&dir).is_err() {
-                dir = fallback;
-                std::fs::create_dir_all(&dir)
-                    .map_err(|err| format!("cannot create screen dir {}: {err}", dir.display()))?;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
-            Some(dir)
+            Some(screen_dir())
         } else {
             None
         };
+        let screen_terminfo = screen_name
+            .as_ref()
+            .and_then(|_| screen_terminfo_dir(data_dir));
         let screen_exists = screen_name.as_deref().is_some_and(|name| {
             screen_dir
                 .as_ref()
@@ -896,7 +1043,14 @@ impl Session {
         if let Some(dir) = &screen_dir {
             cmd.env("SCREENDIR", dir);
         }
-        cmd.env("TERM", "xterm-256color");
+        if let Some(terminfo) = &screen_terminfo {
+            cmd.env("TERM", SCREEN_TERM);
+            if let Some(dirs) = screen_terminfo_dirs(terminfo) {
+                cmd.env("TERMINFO_DIRS", dirs);
+            }
+        } else {
+            cmd.env("TERM", "xterm-256color");
+        }
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Blazar");
         for (key, value) in &profile.env {
@@ -939,21 +1093,21 @@ impl Session {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|err| format!("openpty failed: {err}"))?;
+            .map_err(|err| format!("не удалось открыть PTY: {err}"))?;
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|err| format!("spawn failed: {err}"))?;
+            .map_err(|err| format!("не удалось запустить процесс: {err}"))?;
         drop(pair.slave);
         let killer = child.clone_killer();
         let writer_box: Box<dyn Write + Send> = pair
             .master
             .take_writer()
-            .map_err(|err| format!("cannot take PTY writer: {err}"))?;
+            .map_err(|err| format!("не удалось открыть запись PTY: {err}"))?;
         let reader = pair
             .master
             .try_clone_reader()
-            .map_err(|err| format!("cannot clone PTY reader: {err}"))?;
+            .map_err(|err| format!("не удалось открыть чтение PTY: {err}"))?;
         let master = pair.master;
 
         let writer = Arc::new(Mutex::new(writer_box));
@@ -1024,6 +1178,7 @@ impl Session {
         let alive = Arc::new(AtomicBool::new(true));
         let done = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
 
         spawn_reader(
             reader,
@@ -1054,6 +1209,9 @@ impl Session {
             trigger_hits.clone(),
             done.clone(),
             detached.clone(),
+            active.clone(),
+            cfg.general.notify_on_finish,
+            cfg.general.notify_on_finish_secs,
         );
 
         let delay = profile
@@ -1148,6 +1306,7 @@ impl Session {
             detached,
             trigger_hits,
             hooks: profile.hooks.clone(),
+            active,
             rt: rt.clone(),
             title_slot,
             command_capture: Mutex::new(CommandCapture::default()),
@@ -1196,6 +1355,13 @@ impl Session {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         }
+    }
+
+    /// Keyboard or paste input returns the view to the live bottom before it
+    /// is forwarded, matching the behaviour of a normal terminal.
+    pub fn write_user_input(&self, bytes: &[u8]) {
+        self.scroll_to_bottom();
+        self.write(bytes);
     }
 
     fn visible_cursor_line(&self) -> Option<String> {
@@ -1247,6 +1413,20 @@ impl Session {
         {
             let mut term = lock_or_recover(&self.term);
             term.scroll_display(Scroll::Bottom);
+        }
+        self.rt.ctx.request_repaint();
+    }
+
+    /// Scroll so that the given grid line (history coordinates) is visible.
+    pub fn scroll_to_line(&self, line: i32) {
+        {
+            let mut term = lock_or_recover(&self.term);
+            let screen_lines = term.screen_lines() as i32;
+            let history = term.grid().history_size() as i32;
+            let desired_start = line - screen_lines / 2;
+            let target_offset = (-desired_start).clamp(0, history.max(0));
+            let current = term.grid().display_offset() as i32;
+            term.scroll_display(Scroll::Delta(target_offset - current));
         }
         self.rt.ctx.request_repaint();
     }
@@ -1389,14 +1569,24 @@ impl Session {
     }
 
     pub fn evidence_entry(&self) -> EvidenceEntry {
-        let status = lock_or_recover(&self.status).clone();
+        let state = lock_or_recover(&self.status).clone();
         let ended = lock_or_recover(&self.ended_at).map(|t| t.to_rfc3339());
-        let (exit_code, signal) = match status {
+        let running = state.is_running();
+        let (exit_code, signal) = match state {
             SessionStatus::Running => (None, None),
             SessionStatus::Exited { code, signal } => (Some(code), signal),
         };
+        let status = if running {
+            Some("в работе".to_owned())
+        } else if self.screen_name.is_some() && self.detached.load(Ordering::SeqCst) {
+            Some("screen отсоединён, процесс работает".to_owned())
+        } else {
+            Some("завершена".to_owned())
+        };
         EvidenceEntry {
             session_id: self.id,
+            status,
+            profile_id: (!self.profile.id.is_empty()).then(|| self.profile.id.clone()),
             title: self.title(),
             profile: self.profile_name.clone(),
             kind: self.profile.kind.as_str().to_owned(),
@@ -1455,6 +1645,79 @@ mod tests {
             ctx: ctx.clone(),
             events: EventLog::new(ctx),
         }
+    }
+
+    #[test]
+    fn screen_terminfo_has_no_alternate_screen() {
+        let source = include_str!("../assets/xterm-256color-blazar.ti");
+        assert!(
+            source
+                .lines()
+                .any(|line| line.trim_start().starts_with("xterm-256color-blazar|"))
+        );
+        assert!(!source.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("smcup=") || line.starts_with("rmcup=")
+        }));
+    }
+
+    #[test]
+    fn screen_terminfo_is_compiled_when_tic_is_available() {
+        if std::process::Command::new("tic")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = unique_dir("screen-terminfo");
+        let terminfo = screen_terminfo_dir(&dir).expect("tic should compile screen terminfo");
+        assert!(terminfo.join("x").join(SCREEN_TERM).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_input_returns_terminal_to_bottom() {
+        let dir = unique_dir("user-input-scroll");
+        let profile = Profile {
+            name: "scroll-test".into(),
+            kind: ProfileKind::Local,
+            shell: Some("/bin/sh".into()),
+            record: Some(false),
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+        let rt = runtime();
+        let session = Session::spawn(1, &profile, &cfg, &rt, &dir, Arc::new(Vec::new()))
+            .expect("shell must start");
+        wait_for(
+            || {
+                session
+                    .visible_cursor_line()
+                    .is_some_and(|line| is_shell_prompt(&line))
+            },
+            Duration::from_secs(3),
+        );
+        session.shutdown_blocking();
+        session.resize(80, 10);
+        {
+            let mut term = session.term.lock().unwrap();
+            let mut parser: Processor = Processor::new();
+            let text = "history line\r\n".repeat(50);
+            parser.advance(&mut *term, text.as_bytes());
+        }
+        session.scroll(3);
+        let offset = {
+            let term = session.term.lock().unwrap();
+            term.renderable_content().display_offset
+        };
+        assert!(offset > 0);
+        session.write_user_input(b"x");
+        let offset = {
+            let term = session.term.lock().unwrap();
+            term.renderable_content().display_offset
+        };
+        assert_eq!(offset, 0);
     }
 
     #[test]

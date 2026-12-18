@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const DEFAULT_CONFIG_TOML: &str = r#"# Конфигурация Blazar
 # Изменения применяются после перезапуска.
@@ -42,6 +43,13 @@ restore_workspace = true
 persistent_sessions = false
 # Открывать окно развёрнутым на весь экран (не полноэкранный режим).
 start_maximized = true
+# Показывать сворачиваемую левую панель закладок и истории.
+show_sidebar = false
+# Показывать сворачиваемую правую панель информации о хосте.
+show_host_info = false
+# Где хранить пароли: auto (OS keyring через secret-tool, fallback secrets.toml),
+# file (только secrets.toml 0600) или keyring.
+secrets_backend = "auto"
 # Оверлей подсветки shell-команд в терминале (работает и в SSH).
 terminal_syntax_highlighting = true
 # Универсальная подсветка вывода команд и логов (отдельно от команд).
@@ -185,6 +193,12 @@ pub struct General {
     pub dashboard_show_ram: bool,
     pub dashboard_show_memory: bool,
     pub start_maximized: bool,
+    /// Collapsible bookmark/history sidebar.
+    pub show_sidebar: bool,
+    /// Collapsible host-information sidebar.
+    pub show_host_info: bool,
+    /// Password storage: "auto" (OS keyring, fallback file), "file", or "keyring".
+    pub secrets_backend: String,
     pub terminal_syntax_highlighting: bool,
     /// Universal highlighting of command output and logs.
     pub output_syntax_highlighting: bool,
@@ -229,6 +243,9 @@ impl Default for General {
             dashboard_show_ram: true,
             dashboard_show_memory: true,
             start_maximized: true,
+            show_sidebar: false,
+            show_host_info: false,
+            secrets_backend: "auto".into(),
             terminal_syntax_highlighting: true,
             output_syntax_highlighting: true,
             paste_guard: true,
@@ -295,6 +312,9 @@ pub struct ScriptConfig {
     pub name: String,
     pub description: String,
     pub command: String,
+    /// Show this script in the bottom quick-commands bar.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -713,6 +733,89 @@ pub fn load_config(dir: &Path) -> (AppConfig, Vec<String>) {
     (report.cfg, warnings)
 }
 
+fn keyring_available() -> bool {
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    *CHECK.get_or_init(|| {
+        std::process::Command::new("secret-tool")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
+fn backend_uses_keyring(general: &General) -> bool {
+    !matches!(
+        general.secrets_backend.trim().to_lowercase().as_str(),
+        "file" | "secrets.toml" | "off" | "disabled"
+    )
+}
+
+fn keyring_lookup(profile: &str) -> Option<String> {
+    if !keyring_available() {
+        return None;
+    }
+    let output = std::process::Command::new("secret-tool")
+        .args(["lookup", "service", "blazar", "profile", profile])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let password = String::from_utf8_lossy(&output.stdout).to_string();
+    if password.is_empty() {
+        None
+    } else {
+        Some(password)
+    }
+}
+
+fn keyring_store(profile: &str, password: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("secret-tool")
+        .args([
+            "store",
+            "--label",
+            &format!("Blazar: {profile}"),
+            "service",
+            "blazar",
+            "profile",
+            profile,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("не удалось запустить secret-tool: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(password.as_bytes());
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("ошибка secret-tool: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("secret-tool не смог сохранить пароль".into())
+    }
+}
+
+fn keyring_clear(profile: &str) {
+    if !keyring_available() {
+        return;
+    }
+    let _ = std::process::Command::new("secret-tool")
+        .args(["clear", "service", "blazar", "profile", profile])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 const SECRETS_FILE: &str = "secrets.toml";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -723,9 +826,33 @@ struct SecretsFile {
 
 /// Merge passwords from `secrets.toml` into profiles by name.
 fn apply_secrets_report(cfg: &mut AppConfig, dir: &Path) -> Vec<ConfigIssue> {
+    let mut issues = Vec::new();
+    if backend_uses_keyring(&cfg.general) {
+        if keyring_available() {
+            for profile in &mut cfg.profiles {
+                if let Some(password) = keyring_lookup(&profile.name) {
+                    profile.password = Some(password);
+                }
+            }
+        } else if cfg
+            .general
+            .secrets_backend
+            .trim()
+            .eq_ignore_ascii_case("keyring")
+        {
+            issues.push(ConfigIssue {
+                path: dir.join(SECRETS_FILE),
+                message:
+                    "secret-tool (libsecret) не найден: пароли будут читаться из secrets.toml."
+                        .into(),
+                backup: None,
+                blocking: false,
+            });
+        }
+    }
     let path = dir.join(SECRETS_FILE);
     if !path.exists() {
-        return Vec::new();
+        return issues;
     }
     match std::fs::read_to_string(&path)
         .map_err(|err| format!("Не удалось прочитать {}: {err}", path.display()))
@@ -735,35 +862,52 @@ fn apply_secrets_report(cfg: &mut AppConfig, dir: &Path) -> Vec<ConfigIssue> {
         }) {
         Ok(secrets) => {
             for profile in &mut cfg.profiles {
+                if profile.password.is_some() {
+                    continue;
+                }
                 if let Some(password) = secrets.passwords.get(&profile.name) {
                     profile.password = Some(password.clone());
                 }
             }
-            Vec::new()
         }
         Err(message) => {
             let backup = timestamped_backup(&path, "broken");
-            vec![ConfigIssue {
+            issues.push(ConfigIssue {
                 path,
                 message,
                 backup,
                 blocking: true,
-            }]
+            });
         }
     }
+    issues
 }
 
 fn write_secrets(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let use_keyring = backend_uses_keyring(&cfg.general) && keyring_available();
     let mut secrets = SecretsFile::default();
     for profile in &cfg.profiles {
+        if use_keyring
+            && (profile.auth != AuthMode::Password
+                || profile
+                    .password
+                    .as_deref()
+                    .is_none_or(|value| value.is_empty()))
+        {
+            keyring_clear(&profile.name);
+        }
         if profile.auth != AuthMode::Password {
             continue;
         }
-        if let Some(password) = profile.password.as_ref().filter(|value| !value.is_empty()) {
-            secrets
-                .passwords
-                .insert(profile.name.clone(), password.clone());
+        let Some(password) = profile.password.as_ref().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if use_keyring && keyring_store(&profile.name, password).is_ok() {
+            continue;
         }
+        secrets
+            .passwords
+            .insert(profile.name.clone(), password.clone());
     }
     let path = dir.join(SECRETS_FILE);
     let tmp = dir.join("secrets.toml.tmp");

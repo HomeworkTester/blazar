@@ -12,6 +12,10 @@
 
 Пути можно переопределить `BLAZAR_CONFIG_DIR` и `BLAZAR_DATA_DIR`.
 
+## Где хранятся пароли, если включён OS keyring?
+
+При `secrets_backend = "auto"` или `"keyring"` Blazar использует `secret-tool` (libsecret), если он установлен в системе: пароль сохраняется в keyring по атрибутам `service=blazar`, `profile=<имя>`. Если `secret-tool` недоступен, остаётся `secrets.toml` с правами `0600`. При режиме `file` keyring не используется.
+
 ## Где мои пароли после обновления?
 
 Они не меняются. Обновление заменяет только исполняемый файл. `config.toml`, `secrets.toml`, история и раскладка остаются в своих каталогах.

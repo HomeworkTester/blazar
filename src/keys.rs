@@ -332,6 +332,11 @@ pub fn ssh_copy_id_command(profile: &Profile, key: &SshKeyInfo) -> Option<String
         parts.push("-p".to_owned());
         parts.push(port.to_string());
     }
+    // Keep ProxyJump / ProxyCommand / ConnectTimeout and other profile
+    // options consistent with normal sessions.
+    for arg in &profile.extra_args {
+        parts.push(shell_quote(arg));
+    }
     parts.push(shell_quote(&ssh_target(profile)));
     Some(parts.join(" "))
 }

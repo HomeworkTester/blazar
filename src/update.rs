@@ -189,16 +189,25 @@ pub struct UpdateService {
 }
 
 impl UpdateService {
-    pub fn start(ctx: egui::Context, current: Version) -> Self {
+    pub fn start(ctx: egui::Context, current: Version, auto_check: bool) -> Self {
         let (check_tx, check_rx) = mpsc::channel::<()>();
         let (result_tx, result_rx) = mpsc::channel::<UpdateCheck>();
         thread::spawn(move || {
-            let mut first = true;
+            // With auto-check disabled the worker never opens a network
+            // connection on its own; manual checks still work immediately.
+            let mut first = auto_check;
             loop {
                 if !first {
-                    match check_rx.recv_timeout(CHECK_INTERVAL) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    if auto_check {
+                        match check_rx.recv_timeout(CHECK_INTERVAL) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match check_rx.recv() {
+                            Ok(()) => {}
+                            Err(_) => break,
+                        }
                     }
                 }
                 first = false;

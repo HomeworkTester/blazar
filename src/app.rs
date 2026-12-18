@@ -1,7 +1,8 @@
 //! Blazar application shell: menu, tabs, panes, palette, events, evidence export.
 
 use crate::config::{
-    self, AppConfig, AuthMode, Hooks, MacroConfig, Profile, ProfileKind, ScriptConfig,
+    self, AppConfig, AuthMode, ConfigIssue, Hooks, MacroConfig, Profile, ProfileKind, SaveOutcome,
+    ScriptConfig,
 };
 use crate::design::{self, Palette};
 use crate::editor;
@@ -10,26 +11,27 @@ use crate::keys::{self, GenerateKeyRequest, SshKeyInfo};
 use crate::metrics::{self, HostMetrics};
 use crate::script::decode_escapes;
 use crate::session::{EvidenceEntry, Session, SessionStatus};
-use crate::terminal::{TermAction, Theme, show_terminal};
+use crate::terminal::{TermAction, TermSearch, Theme, show_terminal};
 use crate::trigger::{CompiledTrigger, compile_triggers};
 use crate::update::{self, InstallEvent, StagedUpdate, UpdateCheck, UpdateService};
 use chrono::Local;
 use eframe::egui;
 use egui::{
-    Align, Key, KeyboardShortcut, Layout as EguiLayout, Modifiers, RichText, ViewportCommand,
+    Align, Align2, Key, KeyboardShortcut, Layout as EguiLayout, Modifiers, RichText,
+    ViewportCommand,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 struct Tab {
     id: u64,
@@ -246,6 +248,9 @@ struct WorkspaceTab {
 enum WorkspaceLayout {
     Leaf {
         profile: String,
+        /// Stable profile id (0.3.0+). Older files only have the name.
+        #[serde(default)]
+        profile_id: Option<String>,
         screen: Option<String>,
     },
     Split {
@@ -260,11 +265,21 @@ impl WorkspaceLayout {
     fn from_layout(layout: &Layout, sessions: &HashMap<u64, Session>) -> Self {
         match layout {
             Layout::Leaf(id) => {
-                let (profile, screen) = sessions
+                let (profile, profile_id, screen) = sessions
                     .get(id)
-                    .map(|session| (session.profile_name.clone(), session.screen_name.clone()))
-                    .unwrap_or_else(|| ("Локальная оболочка".to_owned(), None));
-                Self::Leaf { profile, screen }
+                    .map(|session| {
+                        (
+                            session.profile_name.clone(),
+                            (!session.profile.id.is_empty()).then(|| session.profile.id.clone()),
+                            session.screen_name.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (String::new(), None, None));
+                Self::Leaf {
+                    profile,
+                    profile_id,
+                    screen,
+                }
             }
             Layout::Split {
                 dir,
@@ -428,6 +443,10 @@ enum Cmd {
     CloseTab(u64),
     SelectTab(u64),
     RenameTab(u64),
+    MoveTab {
+        tab_id: u64,
+        offset: i32,
+    },
     ResetTabTitle(u64),
     SaveTab(u64),
     SaveUnsavedSession(u64),
@@ -505,8 +524,8 @@ impl ProbeState {
         match self {
             Self::Unknown => "не проверялся".to_owned(),
             Self::Checking => "проверка…".to_owned(),
-            Self::Online { latency_ms } => format!("онлайн · {latency_ms} мс"),
-            Self::Offline(reason) => format!("офлайн · {reason}"),
+            Self::Online { latency_ms } => format!("TCP доступен · {latency_ms} мс"),
+            Self::Offline(reason) => format!("TCP недоступен · {reason}"),
         }
     }
 }
@@ -543,8 +562,8 @@ impl DashboardFilter {
     fn label(self) -> &'static str {
         match self {
             Self::All => "Все",
-            Self::Online => "Онлайн",
-            Self::Offline => "Офлайн",
+            Self::Online => "TCP доступен",
+            Self::Offline => "TCP недоступен",
             Self::WithSessions => "С сессиями",
             Self::Grouped => "В группах",
         }
@@ -559,7 +578,7 @@ struct SavedTab {
     layout: WorkspaceLayout,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct QuickConnect {
     host: String,
     user: String,
@@ -829,6 +848,91 @@ struct SessionRow {
 
 type MacroTarget = (String, Arc<Mutex<Box<dyn Write + Send>>>, Arc<AtomicBool>);
 
+#[derive(Clone, Debug)]
+struct ScriptRun {
+    id: u64,
+    host: String,
+    script: String,
+    status: String,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    log: Option<PathBuf>,
+    error: Option<String>,
+    started: String,
+}
+
+#[derive(Clone, Debug)]
+struct RunOutcome {
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    timed_out: bool,
+    error: Option<String>,
+    log: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct UndoState {
+    label: String,
+    cfg: AppConfig,
+    saved_tabs: Vec<SavedTab>,
+    archive: Vec<EvidenceEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseTarget {
+    Pane(u64),
+    Tab(u64),
+    Window,
+}
+
+#[derive(Clone)]
+struct CloseConfirm {
+    target: CloseTarget,
+    sessions: Vec<(u64, String, bool)>,
+    /// Sessions with `screen` set that cannot be detached are treated as live
+    /// processes and need the same confirmation.
+    dont_ask: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfirmAction {
+    DeleteGroup(String),
+    MergeGroups { from: String, to: String },
+    DeleteSavedTab(u64),
+    ClearHistory,
+    OpenManager,
+}
+
+struct ConfirmDialog {
+    title: String,
+    message: String,
+    confirm_label: String,
+    action: ConfirmAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyAction {
+    ManagerClose,
+    ManagerSelect(Option<usize>),
+    ScriptsClose,
+    SettingsClose,
+    QuickClose,
+}
+
+struct DirtyGuard {
+    title: String,
+    message: String,
+    action: DirtyAction,
+    can_save: bool,
+}
+
+struct PendingPaste {
+    session_id: u64,
+    bytes: Vec<u8>,
+    lines: usize,
+    preview: String,
+}
+
 pub struct BlazarApp {
     cfg: AppConfig,
     data_dir: PathBuf,
@@ -857,6 +961,8 @@ pub struct BlazarApp {
     show_export: bool,
     export_needs_focus: bool,
     export_dir: String,
+    export_ack_secrets: bool,
+    export_ack_existing: bool,
     export_status: Option<String>,
     archive: Vec<EvidenceEntry>,
     completed_tx: Sender<EvidenceEntry>,
@@ -891,8 +997,8 @@ pub struct BlazarApp {
     dashboard_notice: Option<Notice>,
     dashboard_probe_at: Instant,
     host_probes: HashMap<String, HostProbe>,
-    probe_tx: Sender<(String, HostProbe)>,
-    probe_rx: Receiver<(String, HostProbe)>,
+    probe_tx: Sender<(u64, String, HostProbe)>,
+    probe_rx: Receiver<(u64, String, HostProbe)>,
     probing: HashSet<String>,
     show_settings: bool,
     settings_tab: SettingsTab,
@@ -932,6 +1038,42 @@ pub struct BlazarApp {
     deploy_hosts: HashSet<String>,
     deploy_mode: DeployMode,
     deploy_notice: Option<Notice>,
+    // Configuration diagnostics and safe saving.
+    config_issues: Vec<ConfigIssue>,
+    config_blocked: bool,
+    config_issue_open: bool,
+    config_mtime: Option<SystemTime>,
+    config_conflict_pending: Option<AppConfig>,
+    config_conflict_open: bool,
+    confirm_dialog: Option<ConfirmDialog>,
+    close_confirm: Option<CloseConfirm>,
+    skip_close_confirm: bool,
+    dirty_guard: Option<DirtyGuard>,
+    undo: Option<UndoState>,
+    toast: Option<Notice>,
+    toast_until: Option<Instant>,
+    pending_paste: Option<PendingPaste>,
+    terminal_search: Option<TermSearch>,
+    show_run_results: bool,
+    script_runs: Vec<ScriptRun>,
+    next_run_id: u64,
+    run_queue: VecDeque<(usize, Profile, String, String)>,
+    run_running: usize,
+    run_tx: Sender<(usize, RunOutcome)>,
+    run_rx: Receiver<(usize, RunOutcome)>,
+    run_notice: Option<Notice>,
+    allow_close: bool,
+    terminate_screen_on_exit: bool,
+    // Bounded host probing pool.
+    probe_queue: VecDeque<Profile>,
+    probe_running: usize,
+    probe_epoch: u64,
+    metrics_jobs_tx: Sender<(u64, Profile, ProbeState)>,
+    metrics_jobs_rx: Receiver<(u64, Profile, ProbeState)>,
+    metrics_queue: VecDeque<(u64, Profile, ProbeState)>,
+    metrics_running: usize,
+    // Non-UI state introduced by 0.3.0 fixes.
+    missing_profiles: Vec<String>,
 }
 
 impl BlazarApp {
@@ -945,9 +1087,22 @@ impl BlazarApp {
             ctx: ctx.clone(),
             events: events.clone(),
         };
-        let (mut cfg, warnings) = config::load_config(&config_dir);
-        for warning in warnings {
-            events.push("конфиг", Level::Warn, warning);
+        crate::session::cleanup_askpass_helpers(&data_dir);
+        let report = config::load_config_report(&config_dir);
+        let config_blocked_from_file = report.blocking_issue().is_some();
+        let mut config_issues = report.issues;
+        let config_mtime = config::config_mtime(&config_dir);
+        let mut cfg = report.cfg;
+        for issue in &config_issues {
+            events.push(
+                "конфиг",
+                if issue.blocking {
+                    Level::Error
+                } else {
+                    Level::Warn
+                },
+                issue.message.clone(),
+            );
         }
         if !cfg
             .profiles
@@ -956,8 +1111,31 @@ impl BlazarApp {
         {
             cfg.profiles.insert(0, Profile::local_default(&cfg.general));
         }
+        config::ensure_profile_ids(&mut cfg);
+        for trigger in &cfg.triggers {
+            if trigger.pattern.trim().is_empty() {
+                continue;
+            }
+            if let Err(err) = regex::Regex::new(&trigger.pattern) {
+                config_issues.push(ConfigIssue {
+                    path: config_dir.join("config.toml"),
+                    message: format!(
+                        "Триггер «{}»: некорректное регулярное выражение: {err}",
+                        trigger.name
+                    ),
+                    backup: None,
+                    blocking: false,
+                });
+            }
+        }
+        let config_blocked =
+            config_blocked_from_file || config_issues.iter().any(|issue| issue.blocking);
+        let config_issue_open = !config_issues.is_empty();
         let palette_colors = Palette::for_theme(&cfg.theme.name);
         design::apply(&ctx, &cfg.theme.name, cfg.general.ui_font_size);
+        if let Err(err) = design::install_monospace_font(&ctx, &cfg.general.terminal_font_family) {
+            events.push("конфиг", Level::Warn, err);
+        }
         ctx.options_mut(|options| {
             options.zoom_with_keyboard = false;
             options.input_options.zoom_modifier = Modifiers::NONE;
@@ -965,6 +1143,8 @@ impl BlazarApp {
         let profiles = config::selectable_profiles(&cfg);
         let (completed_tx, completed_rx) = mpsc::channel();
         let (probe_tx, probe_rx) = mpsc::channel();
+        let (metrics_jobs_tx, metrics_jobs_rx) = mpsc::channel();
+        let (run_tx, run_rx) = mpsc::channel();
         let show_events = cfg.general.show_events;
         let triggers = compile_triggers(&cfg.triggers, &runtime);
         let theme = Theme::by_name(&cfg.theme.name);
@@ -1001,7 +1181,9 @@ impl BlazarApp {
             comment: "blazar".into(),
             passphrase: String::new(),
         };
-        let update_service = UpdateService::start(ctx.clone(), update::current_version());
+        let update_auto_check = cfg.general.update_check_enabled;
+        let update_service =
+            UpdateService::start(ctx.clone(), update::current_version(), update_auto_check);
 
         let mut app = Self {
             cfg,
@@ -1031,6 +1213,8 @@ impl BlazarApp {
             show_export: false,
             export_needs_focus: false,
             export_dir: String::new(),
+            export_ack_secrets: false,
+            export_ack_existing: false,
             export_status: None,
             archive: Vec::new(),
             completed_tx,
@@ -1095,7 +1279,7 @@ impl BlazarApp {
             fullscreen_initialized: false,
             update_service,
             update_check: None,
-            update_checking: true,
+            update_checking: update_auto_check,
             update_download: None,
             update_download_rx: None,
             update_notice: None,
@@ -1106,6 +1290,39 @@ impl BlazarApp {
             deploy_hosts: HashSet::new(),
             deploy_mode: DeployMode::Queue,
             deploy_notice: None,
+            config_issue_open,
+            config_issues,
+            config_blocked,
+            config_mtime,
+            config_conflict_pending: None,
+            config_conflict_open: false,
+            confirm_dialog: None,
+            close_confirm: None,
+            skip_close_confirm: false,
+            dirty_guard: None,
+            undo: None,
+            toast: None,
+            toast_until: None,
+            pending_paste: None,
+            terminal_search: None,
+            show_run_results: false,
+            script_runs: Vec::new(),
+            next_run_id: 1,
+            run_queue: VecDeque::new(),
+            run_running: 0,
+            run_tx,
+            run_rx,
+            run_notice: None,
+            allow_close: false,
+            terminate_screen_on_exit: false,
+            probe_queue: VecDeque::new(),
+            probe_running: 0,
+            probe_epoch: 0,
+            metrics_jobs_tx,
+            metrics_jobs_rx,
+            metrics_queue: VecDeque::new(),
+            metrics_running: 0,
+            missing_profiles: Vec::new(),
         };
 
         app.load_archive();
@@ -1133,6 +1350,18 @@ impl BlazarApp {
         let restore = app.cfg.general.restore_workspace && workspace_restore_allowed();
         if !(restore && app.restore_workspace()) {
             app.create_tab(local_idx);
+        }
+        app.reconcile_archive_with_sessions();
+        if !app.missing_profiles.is_empty() && app.confirm_dialog.is_none() {
+            let names = app.missing_profiles.join(", ");
+            app.confirm_dialog = Some(ConfirmDialog {
+                title: "Панели не восстановлены".into(),
+                message: format!(
+                    "Не найдены профили или screen-сессии: {names}. Локальная оболочка вместо них не подставлена. Проверьте подключения в менеджере; лишние ссылки можно удалить из workspace.json.",
+                ),
+                confirm_label: "Открыть менеджер".into(),
+                action: ConfirmAction::OpenManager,
+            });
         }
         if std::env::var_os("BLAZAR_DEMO_SPLIT").is_some()
             && let Some(tab) = app.tabs.get(app.active_tab)
@@ -1237,6 +1466,160 @@ impl BlazarApp {
         app
     }
 
+    fn notify(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        self.runtime.events.push(
+            "интерфейс",
+            if error { Level::Error } else { Level::Info },
+            text.clone(),
+        );
+        self.toast = Some(Notice { text, error });
+        self.toast_until = Some(Instant::now() + Duration::from_secs(8));
+    }
+
+    fn record_file_issue(&mut self, path: &std::path::Path, message: String, blocking: bool) {
+        let backup = config::timestamped_backup(path, "broken");
+        self.runtime.events.push(
+            "файлы",
+            Level::Error,
+            format!(
+                "{message}{}",
+                backup
+                    .as_ref()
+                    .map(|path| format!(" (копия: {})", path.display()))
+                    .unwrap_or_default()
+            ),
+        );
+        self.config_issues.push(ConfigIssue {
+            path: path.to_path_buf(),
+            message,
+            backup,
+            blocking,
+        });
+        if blocking {
+            self.config_blocked = true;
+        }
+        self.config_issue_open = true;
+    }
+
+    /// Save config.toml only if it was not changed by another Blazar window.
+    /// A conflict opens the conflict dialog and returns an error so callers
+    /// do not pretend their in-memory change was persisted.
+    fn save_config_guarded(&mut self, new_cfg: &AppConfig) -> Result<(), String> {
+        if self.config_blocked {
+            return Err(
+                "Конфигурация не прочитана при запуске. Подтвердите работу с настройками по умолчанию или исправьте config.toml."
+                    .into(),
+            );
+        }
+        match config::save_config_checked(&self.config_dir, new_cfg, self.config_mtime)? {
+            SaveOutcome::Saved => {
+                self.config_mtime = config::config_mtime(&self.config_dir);
+                Ok(())
+            }
+            SaveOutcome::Conflict => {
+                self.config_conflict_pending = Some(new_cfg.clone());
+                self.config_conflict_open = true;
+                Err(
+                    "config.toml изменён другим окном Blazar. Выберите «Перечитать с диска» или «Перезаписать» в диалоге конфликта."
+                        .into(),
+                )
+            }
+        }
+    }
+
+    fn apply_config_globally(&mut self, cfg: AppConfig) {
+        self.cfg = cfg;
+        self.rebuild_profiles();
+        self.palette_colors = Palette::for_theme(&self.cfg.theme.name);
+        self.theme = Theme::by_name(&self.cfg.theme.name);
+        self.settings_theme = self.cfg.theme.name.clone();
+        design::apply(
+            &self.runtime.ctx,
+            &self.cfg.theme.name,
+            self.cfg.general.ui_font_size,
+        );
+        if let Err(err) = design::install_monospace_font(
+            &self.runtime.ctx,
+            &self.cfg.general.terminal_font_family,
+        ) {
+            self.runtime.events.push("конфиг", Level::Warn, err);
+        }
+        self.refresh_tab_titles();
+        self.runtime.ctx.request_repaint();
+    }
+
+    fn reload_config_from_disk(&mut self) {
+        let report = config::load_config_report(&self.config_dir);
+        let mut cfg = report.cfg;
+        if !cfg
+            .profiles
+            .iter()
+            .any(|profile| profile.kind == ProfileKind::Local)
+        {
+            cfg.profiles.insert(0, Profile::local_default(&cfg.general));
+        }
+        config::ensure_profile_ids(&mut cfg);
+        self.config_issues = report.issues;
+        self.config_blocked = self.config_issues.iter().any(|issue| issue.blocking);
+        self.config_mtime = config::config_mtime(&self.config_dir);
+        self.apply_config_globally(cfg);
+        self.config_conflict_pending = None;
+        self.config_conflict_open = false;
+        self.notify("Конфигурация перечитана с диска.", false);
+    }
+
+    fn force_overwrite_config(&mut self) {
+        let Some(cfg) = self.config_conflict_pending.take() else {
+            self.config_conflict_open = false;
+            return;
+        };
+        match config::save_config(&self.config_dir, &cfg) {
+            Ok(()) => {
+                self.config_mtime = config::config_mtime(&self.config_dir);
+                self.config_conflict_open = false;
+                self.apply_config_globally(cfg);
+                self.notify("Конфигурация перезаписана по вашему выбору.", false);
+            }
+            Err(err) => {
+                self.notify(format!("Не удалось сохранить конфигурацию: {err}"), true);
+            }
+        }
+    }
+
+    fn open_path(&self, path: &std::path::Path) {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    fn save_undo_snapshot(&mut self, label: impl Into<String>) {
+        self.undo = Some(UndoState {
+            label: label.into(),
+            cfg: self.cfg.clone(),
+            saved_tabs: self.saved_tabs.clone(),
+            archive: self.archive.clone(),
+        });
+    }
+
+    fn undo_last_action(&mut self) {
+        let Some(state) = self.undo.take() else {
+            return;
+        };
+        self.cfg = state.cfg;
+        self.saved_tabs = state.saved_tabs;
+        self.archive = state.archive;
+        self.rebuild_profiles();
+        self.save_saved_tabs();
+        self.save_archive_exact();
+        let cfg = self.cfg.clone();
+        let _ = self.save_config_guarded(&cfg);
+        self.notify(format!("Отменено: {}", state.label), false);
+    }
+
     fn spawn_profile(&mut self, profile: &Profile) -> Option<u64> {
         let cfg = self.cfg.clone();
         self.spawn_profile_with_cfg(profile, &cfg)
@@ -1269,11 +1652,15 @@ impl BlazarApp {
                 Some(id)
             }
             Err(err) => {
-                self.runtime.events.push(
-                    &profile.name,
-                    Level::Error,
-                    format!("cannot start session: {err}"),
-                );
+                let message = format!("Не удалось запустить сессию «{}»: {err}", profile.name);
+                self.runtime
+                    .events
+                    .push(&profile.name, Level::Error, message.clone());
+                self.toast = Some(Notice {
+                    text: message,
+                    error: true,
+                });
+                self.toast_until = Some(Instant::now() + Duration::from_secs(12));
                 None
             }
         }
@@ -1304,25 +1691,42 @@ impl BlazarApp {
         self.push_tab(title, session_id)
     }
 
-    fn resume_screen_session(&mut self, profile_name: &str, screen_name: &str) -> Option<u64> {
+    fn resume_screen_session(
+        &mut self,
+        profile_name: &str,
+        screen_name: &str,
+    ) -> Result<u64, String> {
         let mut profile = self
             .cfg
             .profiles
             .iter()
             .find(|profile| profile.name == profile_name)
-            .cloned()?;
+            .cloned()
+            .ok_or_else(|| format!("Профиль «{profile_name}» не найден."))?;
+        // Do not call `screen -dmS` when the server is gone: that silently
+        // creates a new shell while the UI says "продолжено".
+        if !crate::session::screen_session_exists_named(screen_name) {
+            return Err(format!(
+                "Screen-сессия «{screen_name}» не найдена. Новый shell не создан; откройте профиль заново."
+            ));
+        }
         profile.screen_session = Some(screen_name.to_owned());
         let mut cfg = self.cfg.clone();
         cfg.general.persistent_sessions = true;
-        let session_id = self.spawn_profile_with_cfg(&profile, &cfg)?;
+        let session_id = self
+            .spawn_profile_with_cfg(&profile, &cfg)
+            .ok_or_else(|| format!("Не удалось запустить сессию для профиля «{profile_name}»."))?;
         let title = format!("{profile_name} (продолжено)");
-        let tab_id = self.push_tab(&title, session_id)?;
+        let tab_id = self
+            .push_tab(&title, session_id)
+            .ok_or_else(|| "Не удалось создать вкладку.".to_owned())?;
         self.runtime.events.push(
             "сессия",
             Level::Info,
             format!("сессия screen «{screen_name}» продолжена"),
         );
-        Some(tab_id)
+        self.reconcile_archive_with_sessions();
+        Ok(tab_id)
     }
 
     fn push_tab(&mut self, title: &str, session_id: u64) -> Option<u64> {
@@ -1535,6 +1939,17 @@ impl BlazarApp {
         let Some(profile) = self.profiles.get(profile_idx).cloned() else {
             return;
         };
+        // Clicking the profile that is already in this pane is a no-op; it
+        // must not restart the live session (0.2.x restarted it).
+        if let Some(current) = self.sessions.get(&session_id) {
+            let same = (!current.profile.id.is_empty() && current.profile.id == profile.id)
+                || current.profile.name == profile.name;
+            if same {
+                self.focus_request = Some(session_id);
+                self.focused_session = Some(session_id);
+                return;
+            }
+        }
         let Some(new_id) = self.spawn_profile(&profile) else {
             return;
         };
@@ -1568,6 +1983,10 @@ impl BlazarApp {
     }
 
     fn shutdown_session(&mut self, session_id: u64) {
+        self.shutdown_session_with_mode(session_id, false);
+    }
+
+    fn shutdown_session_with_mode(&mut self, session_id: u64, detach_screen: bool) {
         if let Some(session) = self.sessions.remove(&session_id) {
             let entry = session.evidence_entry();
             self.archive_upsert(entry);
@@ -1576,15 +1995,20 @@ impl BlazarApp {
             // the hook and trigger post_disconnect too early.
             let sender = self.completed_tx.clone();
             let ctx = self.runtime.ctx.clone();
+            let screen = session.is_screen();
             std::thread::spawn(move || {
-                session.shutdown_blocking();
+                if detach_screen && screen {
+                    session.detach_blocking();
+                } else {
+                    session.shutdown_blocking();
+                }
                 let _ = sender.send(session.evidence_entry());
                 ctx.request_repaint();
             });
         }
     }
 
-    fn close_session(&mut self, session_id: u64) {
+    fn close_session_mode(&mut self, session_id: u64, detach_screen: bool) {
         let active_tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         let mut emptied_tabs = Vec::new();
         for tab in &mut self.tabs {
@@ -1609,7 +2033,7 @@ impl BlazarApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
-        self.shutdown_session(session_id);
+        self.shutdown_session_with_mode(session_id, detach_screen);
         if self.focused_session == Some(session_id) || self.focused_session.is_none() {
             self.focused_session = self
                 .tabs
@@ -1622,7 +2046,7 @@ impl BlazarApp {
             .push("окно", Level::Info, format!("панель {session_id} закрыта"));
     }
 
-    fn close_tab(&mut self, tab_id: u64) {
+    fn close_tab_mode(&mut self, tab_id: u64, detach_screen: bool) {
         let Some(pos) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
@@ -1636,7 +2060,7 @@ impl BlazarApp {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
         for session_id in leaves {
-            self.shutdown_session(session_id);
+            self.shutdown_session_with_mode(session_id, detach_screen);
         }
         if self
             .focused_session
@@ -1669,26 +2093,52 @@ impl BlazarApp {
 
     fn restore_layout(&mut self, workspace: &WorkspaceLayout) -> Option<Layout> {
         match workspace {
-            WorkspaceLayout::Leaf { profile, screen } => {
-                let mut profile = self
-                    .cfg
-                    .profiles
-                    .iter()
-                    .find(|item| item.name == *profile)
-                    .cloned()
-                    .or_else(|| {
-                        self.profiles
-                            .iter()
-                            .find(|item| item.name == *profile)
-                            .cloned()
-                    })
+            WorkspaceLayout::Leaf {
+                profile,
+                profile_id,
+                screen,
+            } => {
+                // Never substitute the local shell for a missing SSH profile:
+                // a command aimed at production must not run on this machine.
+                let missing_name = profile.clone();
+                let found = profile_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| self.cfg.profiles.iter().find(|item| item.id == id).cloned())
                     .or_else(|| {
                         self.cfg
                             .profiles
                             .iter()
-                            .find(|item| item.kind == ProfileKind::Local)
+                            .find(|item| item.name == *profile)
                             .cloned()
-                    })?;
+                    });
+                let Some(mut profile) = found else {
+                    self.missing_profiles.push(missing_name.clone());
+                    self.runtime.events.push(
+                        "окно",
+                        Level::Error,
+                        format!(
+                            "профиль «{missing_name}» не найден: панель не восстановлена (локальная оболочка не подставлена)"
+                        ),
+                    );
+                    return None;
+                };
+                if self.cfg.general.persistent_sessions
+                    && crate::session::screen_available_pub()
+                    && let Some(screen) = screen
+                    && !crate::session::screen_session_exists_named(screen)
+                {
+                    self.runtime.events.push(
+                        "окно",
+                        Level::Warn,
+                        format!(
+                            "screen-сессия «{screen}» не найдена: панель «{missing_name}» не восстановлена"
+                        ),
+                    );
+                    self.missing_profiles
+                        .push(format!("{missing_name} (screen {screen})"));
+                    return None;
+                }
                 if self.cfg.general.persistent_sessions && crate::session::screen_available_pub() {
                     profile.screen_session = screen.clone();
                 } else {
@@ -1717,17 +2167,35 @@ impl BlazarApp {
 
     fn restore_workspace(&mut self) -> bool {
         let path = self.data_dir.join("workspace.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        if !path.exists() {
             return false;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!("Не удалось прочитать {}: {err}", path.display()),
+                    false,
+                );
+                return false;
+            }
         };
-        let Ok(snapshot) = serde_json::from_str::<WorkspaceSnapshot>(&text) else {
-            self.runtime.events.push(
-                "окно",
-                Level::Warn,
-                "не удалось разобрать workspace.json, открываю локальную вкладку",
-            );
-            return false;
+        let snapshot = match serde_json::from_str::<WorkspaceSnapshot>(&text) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!(
+                        "Не удалось разобрать {}: {err}. Панели не восстановлены; файл сохранён в резервной копии.",
+                        path.display()
+                    ),
+                    false,
+                );
+                return false;
+            }
         };
+        let had_tabs = !snapshot.tabs.is_empty();
         let mut tabs = Vec::new();
         for workspace_tab in snapshot.tabs {
             if let Some(layout) = self.restore_layout(&workspace_tab.layout) {
@@ -1741,7 +2209,37 @@ impl BlazarApp {
                 });
             }
         }
+        // A split whose second leaf referred to a missing profile leaves the
+        // first leaf spawned but unreferenced: close those orphans.
+        let mut referenced_list = Vec::new();
+        for tab in &tabs {
+            tab.layout.leaves(&mut referenced_list);
+        }
+        let referenced: HashSet<u64> = referenced_list.into_iter().collect();
+        let orphans: Vec<u64> = self
+            .sessions
+            .keys()
+            .filter(|id| !referenced.contains(id))
+            .copied()
+            .collect();
+        for id in orphans {
+            self.shutdown_session(id);
+        }
         if tabs.is_empty() {
+            if had_tabs {
+                // The workspace existed but every pane referred to a missing
+                // profile/screen. Keep the explicit "no tabs" state instead of
+                // silently opening a local shell.
+                self.show_dashboard = false;
+                self.notify(
+                    format!(
+                        "Рабочая область не восстановлена: не найдены профили/screen-сессии: {}",
+                        self.missing_profiles.join(", ")
+                    ),
+                    true,
+                );
+                return true;
+            }
             return false;
         }
         self.tabs = tabs;
@@ -1794,18 +2292,52 @@ impl BlazarApp {
 
     fn load_archive(&mut self) {
         let path = self.data_dir.join("sessions.json");
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(mut entries) = serde_json::from_str::<Vec<EvidenceEntry>>(&text)
-        {
-            entries.sort_by(|left, right| left.started.cmp(&right.started));
-            self.next_session_id = self.next_session_id.max(
-                entries
-                    .iter()
-                    .map(|entry| entry.session_id + 1)
-                    .max()
-                    .unwrap_or(1),
-            );
-            self.archive = entries;
+        if !path.exists() {
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!("Не удалось прочитать {}: {err}", path.display()),
+                    false,
+                );
+                return;
+            }
+        };
+        match serde_json::from_str::<Vec<EvidenceEntry>>(&text) {
+            Ok(mut entries) => {
+                entries.sort_by(|left, right| left.started.cmp(&right.started));
+                for entry in &mut entries {
+                    if entry.ended.is_none()
+                        && !entry
+                            .status
+                            .as_deref()
+                            .is_some_and(|status| status.contains("screen отсоединён"))
+                    {
+                        entry.status = Some(
+                        "прервано: нет данных о завершении (возможно, приложение было закрыто аварийно)"
+                            .to_owned(),
+                    );
+                    }
+                }
+                self.next_session_id = self.next_session_id.max(
+                    entries
+                        .iter()
+                        .map(|entry| entry.session_id + 1)
+                        .max()
+                        .unwrap_or(1),
+                );
+                self.archive = entries;
+            }
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!("Не удалось разобрать {}: {err}", path.display()),
+                    false,
+                );
+            }
         }
     }
 
@@ -1847,14 +2379,33 @@ impl BlazarApp {
 
     fn load_saved_tabs(&mut self) {
         let path = self.data_dir.join("saved_tabs.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        if !path.exists() {
             return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!("Не удалось прочитать {}: {err}", path.display()),
+                    false,
+                );
+                return;
+            }
         };
-        let Ok(tabs) = serde_json::from_str::<Vec<SavedTab>>(&text) else {
-            self.runtime
-                .events
-                .push("окно", Level::Warn, "не удалось разобрать saved_tabs.json");
-            return;
+        let tabs = match serde_json::from_str::<Vec<SavedTab>>(&text) {
+            Ok(tabs) => tabs,
+            Err(err) => {
+                self.record_file_issue(
+                    &path,
+                    format!(
+                        "Не удалось разобрать {}: {err}. Сохранённые вкладки не загружены.",
+                        path.display()
+                    ),
+                    false,
+                );
+                return;
+            }
         };
         self.next_saved_tab_id = tabs.iter().map(|tab| tab.id + 1).max().unwrap_or(1);
         self.saved_tabs = tabs;
@@ -2035,16 +2586,56 @@ impl BlazarApp {
         }
     }
 
+    /// Reconcile history records with the sessions restored in this window:
+    /// old "running" entries whose screen was resumed are marked as resumed,
+    /// and missing screen servers are reported as interrupted.
+    fn reconcile_archive_with_sessions(&mut self) {
+        let live: HashMap<u64, Option<String>> = self
+            .sessions
+            .values()
+            .map(|session| (session.id, session.screen_name.clone()))
+            .collect();
+        let mut live_screens: HashMap<String, u64> = HashMap::new();
+        for (id, screen) in &live {
+            if let Some(screen) = screen {
+                live_screens.insert(screen.clone(), *id);
+            }
+        }
+        for entry in &mut self.archive {
+            if entry.ended.is_some() {
+                continue;
+            }
+            if let Some(screen) = entry.screen.clone() {
+                if let Some(live_id) = live_screens.get(&screen)
+                    && *live_id != entry.session_id
+                {
+                    entry.status = Some(format!("продолжена в сессии #{live_id}"));
+                } else if !crate::session::screen_session_exists_named(&screen) {
+                    entry.status = Some("прервано: screen-сессия не найдена".to_owned());
+                } else {
+                    entry.status = Some("screen работает, можно продолжить".to_owned());
+                }
+            } else if !live.contains_key(&entry.session_id) {
+                entry.status = Some("прервано: нет данных о завершении".to_owned());
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let consume = |modifiers: Modifiers, key: Key| {
-            ctx.input_mut(|input| input.consume_shortcut(&KeyboardShortcut::new(modifiers, key)))
+        let escape = |ctx: &egui::Context| {
+            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         };
 
-        // While a modal is open, keyboard shortcuts belong to that modal.
+        // A dialog always owns the keyboard: Esc closes only the top layer.
         if self.palette_open {
-            if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::P)
-                || consume(Modifiers::CTRL, Key::P)
-            {
+            if ctx.input_mut(|input| {
+                input.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    Key::P,
+                ))
+            }) || ctx.input_mut(|input| {
+                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, Key::P))
+            }) {
                 self.close_palette();
                 return;
             }
@@ -2057,8 +2648,37 @@ impl BlazarApp {
             if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                 self.palette_submit = true;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape(ctx) {
                 self.close_palette();
+            }
+            return;
+        }
+        if self.show_run_results {
+            if escape(ctx) {
+                self.show_run_results = false;
+            }
+            return;
+        }
+        if self.config_issue_open
+            || self.config_conflict_open
+            || self.confirm_dialog.is_some()
+            || self.close_confirm.is_some()
+            || self.worker_is_open()
+        {
+            if escape(ctx) {
+                if self.config_conflict_open {
+                    self.config_conflict_open = false;
+                    self.config_conflict_pending = None;
+                } else if self.confirm_dialog.is_some() {
+                    self.confirm_dialog = None;
+                } else if self.close_confirm.is_some() {
+                    self.close_confirm = None;
+                } else if self.dirty_guard.is_some() {
+                    self.dirty_guard = None;
+                } else if self.pending_paste.is_some() {
+                    self.pending_paste = None;
+                }
+                // config_issue_open requires an explicit choice.
             }
             return;
         }
@@ -2066,12 +2686,11 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape(ctx) {
                 if self.manager_delete_confirm {
                     self.manager_delete_confirm = false;
                 } else {
-                    self.show_manager = false;
-                    self.focus_request = self.focused_session;
+                    self.request_manager_close();
                 }
             }
             return;
@@ -2080,7 +2699,7 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape(ctx) {
                 self.show_export = false;
                 self.focus_request = self.focused_session;
             }
@@ -2090,7 +2709,7 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape(ctx) {
                 self.show_deploy = false;
                 self.focus_request = self.focused_session;
             }
@@ -2100,19 +2719,8 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.show_scripts = false;
-                self.focus_request = self.focused_session;
-            }
-            return;
-        }
-        if self.show_dashboard {
-            if ctx.any_popup_open() {
-                return;
-            }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.show_dashboard = false;
-                self.focus_request = self.focused_session;
+            if escape(ctx) {
+                self.request_scripts_close();
             }
             return;
         }
@@ -2120,9 +2728,8 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.show_settings = false;
-                self.focus_request = self.focused_session;
+            if escape(ctx) {
+                self.request_settings_close();
             }
             return;
         }
@@ -2130,26 +2737,84 @@ impl BlazarApp {
             if ctx.any_popup_open() {
                 return;
             }
-            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            if escape(ctx) {
                 self.show_sessions = false;
                 self.focus_request = self.focused_session;
             }
             return;
         }
+        if self.show_quick_connect {
+            if ctx.any_popup_open() {
+                return;
+            }
+            if escape(ctx) {
+                self.request_quick_close();
+            }
+            return;
+        }
+        if self.tab_rename_dialog.is_some() {
+            if escape(ctx) {
+                self.tab_rename_dialog = None;
+                self.focus_request = self.focused_session;
+            }
+            return;
+        }
+        if self.tab_save_dialog.is_some() {
+            if escape(ctx) {
+                self.tab_save_dialog = None;
+                self.focus_request = self.focused_session;
+            }
+            return;
+        }
 
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::T) {
+        // Scrollback search owns Enter/Esc while it is open.
+        if self.terminal_search.is_some() {
+            if escape(ctx) {
+                self.terminal_search = None;
+                self.focus_request = self.focused_session;
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Enter)) {
+                self.search_navigate(true);
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.search_navigate(false);
+                return;
+            }
+            // Other global shortcuts are still available while search is open.
+        }
+
+        let key_bindings = self.cfg.general.key_bindings.clone();
+        let binding = |action: &str, default: egui::KeyboardShortcut| -> egui::KeyboardShortcut {
+            key_bindings
+                .get(action)
+                .and_then(|value| parse_shortcut(value))
+                .unwrap_or(default)
+        };
+        let consume_action = |action: &str, default: egui::KeyboardShortcut| -> bool {
+            let shortcut = binding(action, default);
+            ctx.input_mut(|input| input.consume_shortcut(&shortcut))
+        };
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+        if consume_action("new_tab", KeyboardShortcut::new(ctrl_shift, Key::T)) {
+            self.show_dashboard = false;
             let profile = self.last_profile_idx;
             self.create_tab(profile);
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::W)
-            && let Some(tab) = self.tabs.get(self.active_tab)
-        {
-            let id = tab.id;
-            self.close_tab(id);
+        if consume_action("close_tab", KeyboardShortcut::new(ctrl_shift, Key::W)) {
+            self.request_close_target(CloseTarget::Tab(
+                self.tabs
+                    .get(self.active_tab)
+                    .map(|tab| tab.id)
+                    .unwrap_or(0),
+            ));
         }
-        // Check the more specific shortcut first: egui ignores extra Shift/Alt
-        // when matching Ctrl+Tab.
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) && !self.tabs.is_empty() {
+        if consume_action("prev_tab", KeyboardShortcut::new(ctrl_shift, Key::Tab))
+            && !self.tabs.is_empty()
+        {
             self.active_tab = if self.active_tab == 0 {
                 self.tabs.len() - 1
             } else {
@@ -2159,54 +2824,128 @@ impl BlazarApp {
             self.focus_request = tab.layout.first_leaf();
             self.focused_session = self.focus_request;
         }
-        if consume(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
+        if consume_action("next_tab", KeyboardShortcut::new(ctrl, Key::Tab))
+            && !self.tabs.is_empty()
+        {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
             let tab = &self.tabs[self.active_tab];
             self.focus_request = tab.layout.first_leaf();
             self.focused_session = self.focus_request;
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::P) || consume(Modifiers::CTRL, Key::P) {
+        if consume_action("palette", KeyboardShortcut::new(ctrl_shift, Key::P))
+            || consume_action("palette", KeyboardShortcut::new(ctrl, Key::P))
+        {
             self.open_palette();
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::B) {
-            self.broadcast = !self.broadcast;
+        if consume_action("broadcast", KeyboardShortcut::new(ctrl_shift, Key::B)) {
+            self.apply_cmd(Cmd::ToggleBroadcast);
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::E) {
+        if consume_action("export", KeyboardShortcut::new(ctrl_shift, Key::E)) {
             self.open_export_window();
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::N) {
+        if consume_action("new_window", KeyboardShortcut::new(ctrl_shift, Key::N)) {
             self.open_new_window();
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::H) {
+        if consume_action("manager", KeyboardShortcut::new(ctrl_shift, Key::H)) {
             self.open_manager(ManagerTab::Connections);
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::K) {
+        if consume_action("keys", KeyboardShortcut::new(ctrl_shift, Key::K)) {
             self.open_manager(ManagerTab::Keys);
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::Num4) {
+        if consume_action("split_four", KeyboardShortcut::new(ctrl_shift, Key::Num4)) {
             self.split_active_to_four();
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::D) {
+        if consume_action("dashboard", KeyboardShortcut::new(ctrl_shift, Key::D)) {
             self.open_dashboard();
         }
-        if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::S) {
+        if consume_action("sessions", KeyboardShortcut::new(ctrl_shift, Key::S)) {
             self.open_sessions();
         }
-        if consume(Modifiers::CTRL, Key::Comma) {
+        if consume_action("settings", KeyboardShortcut::new(ctrl, Key::Comma)) {
             self.open_settings(SettingsTab::General);
         }
-        if consume(Modifiers::CTRL, Key::Plus) || consume(Modifiers::CTRL, Key::Equals) {
+        if consume_action("search", KeyboardShortcut::new(ctrl_shift, Key::F))
+            && let Some(session_id) = self.active_session_id()
+        {
+            self.terminal_search = Some(TermSearch::open(session_id));
+        }
+        if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::ArrowRight)) {
+            self.focus_pane_in_direction(true);
+        }
+        if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::ArrowLeft)) {
+            self.focus_pane_in_direction(false);
+        }
+        if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::ArrowDown)) {
+            self.focus_pane_in_direction(true);
+        }
+        if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::ArrowUp)) {
+            self.focus_pane_in_direction(false);
+        }
+        if ctx.input_mut(|input| input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Plus)))
+            || ctx.input_mut(|input| {
+                input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Equals))
+            })
+        {
             self.cfg.general.font_size = (self.cfg.general.font_size + 1.0).min(32.0);
             self.runtime.ctx.request_repaint();
         }
-        if consume(Modifiers::CTRL, Key::Minus) {
+        if ctx.input_mut(|input| input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Minus))) {
             self.cfg.general.font_size = (self.cfg.general.font_size - 1.0).max(8.0);
             self.runtime.ctx.request_repaint();
         }
-        if consume(Modifiers::CTRL, Key::Num0) {
+        if ctx.input_mut(|input| input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Num0))) {
             self.cfg.general.font_size = 14.0;
             self.runtime.ctx.request_repaint();
         }
+
+        // Esc closes the dashboard only when no modal above it is open.
+        if self.show_dashboard && escape(ctx) {
+            self.show_dashboard = false;
+            self.focus_request = self.focused_session;
+        }
+    }
+
+    fn worker_is_open(&self) -> bool {
+        self.pending_paste.is_some() || self.dirty_guard.is_some() || self.config_issue_open
+    }
+
+    fn search_navigate(&mut self, backwards: bool) {
+        let Some(search) = self.terminal_search.as_mut() else {
+            return;
+        };
+        search.next(backwards);
+        let Some(session_id) = search.session_id else {
+            return;
+        };
+        let Some(line) = search.active_line() else {
+            return;
+        };
+        if let Some(session) = self.sessions.get(&session_id) {
+            session.scroll_to_line(line);
+        }
+    }
+
+    fn focus_pane_in_direction(&mut self, forward: bool) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let mut leaves = Vec::new();
+        tab.layout.leaves(&mut leaves);
+        if leaves.is_empty() {
+            return;
+        }
+        let current = self
+            .active_session_id()
+            .and_then(|id| leaves.iter().position(|leaf| *leaf == id))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % leaves.len()
+        } else {
+            (current + leaves.len() - 1) % leaves.len()
+        };
+        let id = leaves[next];
+        self.focus_request = Some(id);
+        self.focused_session = Some(id);
     }
 
     fn open_export_window(&mut self) {
@@ -2225,6 +2964,8 @@ impl BlazarApp {
                 .display()
                 .to_string();
         }
+        self.export_ack_secrets = false;
+        self.export_ack_existing = false;
         self.show_export = true;
         self.export_needs_focus = true;
     }
@@ -2264,6 +3005,14 @@ impl BlazarApp {
             || self.show_quick_connect
             || self.tab_rename_dialog.is_some()
             || self.tab_save_dialog.is_some()
+            || self.config_issue_open
+            || self.config_conflict_open
+            || self.confirm_dialog.is_some()
+            || self.close_confirm.is_some()
+            || self.dirty_guard.is_some()
+            || self.pending_paste.is_some()
+            || self.show_run_results
+            || self.terminal_search.is_some()
     }
 
     fn close_floating_windows(&mut self) {
@@ -2275,6 +3024,925 @@ impl BlazarApp {
         self.show_deploy = false;
         self.show_scripts = false;
         self.show_quick_connect = false;
+    }
+
+    fn live_sessions_for(&self, target: CloseTarget) -> Vec<(u64, String, bool)> {
+        let mut ids = Vec::new();
+        match target {
+            CloseTarget::Pane(id) => ids.push(id),
+            CloseTarget::Tab(tab_id) => {
+                if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+                    tab.layout.leaves(&mut ids);
+                }
+            }
+            CloseTarget::Window => {
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    tab.layout.leaves(&mut ids);
+                }
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    if index == self.active_tab {
+                        continue;
+                    }
+                    tab.layout.leaves(&mut ids);
+                }
+            }
+        }
+        let mut result: Vec<(u64, String, bool)> = Vec::new();
+        for id in ids {
+            if let Some(session) = self.sessions.get(&id)
+                && session.is_running()
+            {
+                result.push((id, session.title(), session.is_screen()));
+            }
+        }
+        result
+    }
+
+    /// Ask before closing live sessions. Screen sessions default to detach.
+    fn request_close_target(&mut self, target: CloseTarget) {
+        if matches!(target, CloseTarget::Tab(0)) {
+            return;
+        }
+        let live = self.live_sessions_for(target);
+        if live.is_empty() || self.skip_close_confirm {
+            self.finish_close(target, true);
+            return;
+        }
+        self.close_confirm = Some(CloseConfirm {
+            target,
+            sessions: live,
+            dont_ask: false,
+        });
+    }
+
+    fn finish_close(&mut self, target: CloseTarget, detach_screen: bool) {
+        match target {
+            CloseTarget::Pane(id) => self.close_session_mode(id, detach_screen),
+            CloseTarget::Tab(tab_id) => self.close_tab_mode(tab_id, detach_screen),
+            CloseTarget::Window => {
+                self.terminate_screen_on_exit = !detach_screen;
+                self.allow_close = true;
+                self.skip_close_confirm = true;
+                self.runtime.ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn request_manager_close(&mut self) {
+        let dirty = self.manager_draft.as_ref().is_some_and(HostDraft::is_dirty);
+        if dirty {
+            self.dirty_guard = Some(DirtyGuard {
+                title: "Подключения".into(),
+                message: "В форме подключения есть несохранённые изменения.".into(),
+                action: DirtyAction::ManagerClose,
+                can_save: true,
+            });
+            return;
+        }
+        self.close_manager_now();
+    }
+
+    fn close_manager_now(&mut self) {
+        self.show_manager = false;
+        self.manager_delete_confirm = false;
+        self.focus_request = self.focused_session;
+    }
+
+    fn select_manager_index(&mut self, index: Option<usize>) {
+        self.manager_draft = match index {
+            Some(index) => self
+                .cfg
+                .profiles
+                .get(index)
+                .map(|profile| HostDraft::from_profile(index, profile)),
+            None => Some(HostDraft::new()),
+        };
+        self.manager_delete_confirm = false;
+        self.manager_notice = None;
+    }
+
+    fn request_scripts_close(&mut self) {
+        if self.scripts_draft != self.cfg.scripts {
+            self.dirty_guard = Some(DirtyGuard {
+                title: "Скрипты".into(),
+                message: "В списке скриптов есть несохранённые изменения.".into(),
+                action: DirtyAction::ScriptsClose,
+                can_save: true,
+            });
+            return;
+        }
+        self.close_scripts_now();
+    }
+
+    fn close_scripts_now(&mut self) {
+        self.show_scripts = false;
+        self.focus_request = self.focused_session;
+    }
+
+    fn request_settings_close(&mut self) {
+        let dirty = self.settings_general != self.cfg.general
+            || self.settings_scripts != self.cfg.scripts
+            || self.settings_theme != self.cfg.theme.name;
+        if dirty {
+            self.dirty_guard = Some(DirtyGuard {
+                title: "Настройки".into(),
+                message: "В настройках есть несохранённые изменения.".into(),
+                action: DirtyAction::SettingsClose,
+                can_save: true,
+            });
+            return;
+        }
+        self.close_settings_now();
+    }
+
+    fn close_settings_now(&mut self) {
+        self.show_settings = false;
+        self.focus_request = self.focused_session;
+    }
+
+    fn request_quick_close(&mut self) {
+        let dirty = !self.quick_connect.host.trim().is_empty()
+            || !self.quick_connect.user.trim().is_empty()
+            || !self.quick_connect.port.trim().is_empty()
+            || !self.quick_connect.name.trim().is_empty();
+        if dirty {
+            self.dirty_guard = Some(DirtyGuard {
+                title: "Быстрое подключение".into(),
+                message: "Поля быстрого подключения заполнены. Закрыть без подключения?".into(),
+                action: DirtyAction::QuickClose,
+                can_save: false,
+            });
+            return;
+        }
+        self.close_quick_now();
+    }
+
+    fn close_quick_now(&mut self) {
+        self.show_quick_connect = false;
+        self.focus_request = self.focused_session;
+    }
+
+    fn persist_scripts_draft(&mut self) -> bool {
+        let mut new_cfg = self.cfg.clone();
+        new_cfg.scripts = self.scripts_draft.clone();
+        match self.save_config_guarded(&new_cfg) {
+            Ok(()) => {
+                self.cfg = new_cfg;
+                self.settings_scripts = self.cfg.scripts.clone();
+                self.scripts_draft = self.cfg.scripts.clone();
+                self.scripts_notice = Some(Notice {
+                    text: "Скрипты сохранены.".into(),
+                    error: false,
+                });
+                true
+            }
+            Err(err) => {
+                self.scripts_notice = Some(Notice {
+                    text: err,
+                    error: true,
+                });
+                false
+            }
+        }
+    }
+
+    fn resolve_dirty(&mut self, save: bool, cancel: bool) {
+        let Some(guard) = self.dirty_guard.take() else {
+            return;
+        };
+        if cancel {
+            return;
+        }
+        if save {
+            let saved = match guard.action {
+                DirtyAction::ManagerClose | DirtyAction::ManagerSelect(_) => {
+                    self.manager_save();
+                    self.manager_notice
+                        .as_ref()
+                        .is_some_and(|notice| !notice.error)
+                }
+                DirtyAction::ScriptsClose => self.persist_scripts_draft(),
+                DirtyAction::SettingsClose => {
+                    let general = self.settings_general.clone();
+                    let scripts = self.settings_scripts.clone();
+                    let theme = self.settings_theme.clone();
+                    self.apply_settings(general, scripts, &theme);
+                    self.settings_notice
+                        .as_ref()
+                        .is_some_and(|notice| !notice.error)
+                }
+                DirtyAction::QuickClose => false,
+            };
+            if !saved {
+                // Keep the guard so the user can fix validation errors.
+                self.dirty_guard = Some(guard);
+                return;
+            }
+        }
+        match guard.action {
+            DirtyAction::ManagerClose => self.close_manager_now(),
+            DirtyAction::ManagerSelect(index) => self.select_manager_index(index),
+            DirtyAction::ScriptsClose => self.close_scripts_now(),
+            DirtyAction::SettingsClose => self.close_settings_now(),
+            DirtyAction::QuickClose => self.close_quick_now(),
+        }
+    }
+
+    fn config_issue_modal(&mut self, ctx: &egui::Context) {
+        if !self.config_issue_open {
+            return;
+        }
+        if self.config_issues.is_empty() {
+            self.config_issue_open = false;
+            return;
+        }
+        let palette = self.palette_colors;
+        let blocking = self.config_blocked;
+        let issues = self.config_issues.clone();
+        let mut open_file: Option<PathBuf> = None;
+        let mut open_backup: Option<PathBuf> = None;
+        let mut proceed = false;
+        egui::Modal::new(egui::Id::unique("blazar-config-issue"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(620.0);
+                ui.label(
+                    RichText::new(if blocking {
+                        "Конфигурация не прочитана"
+                    } else {
+                        "Файлы состояния не прочитаны"
+                    })
+                    .size(design::scaled(18.0))
+                    .color(palette.text),
+                );
+                for issue in &issues {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&issue.message).color(palette.danger));
+                    ui.label(
+                        RichText::new(issue.path.display().to_string())
+                            .monospace()
+                            .small()
+                            .color(palette.muted),
+                    );
+                    if let Some(backup) = &issue.backup {
+                        ui.label(
+                            RichText::new(format!("Резервная копия: {}", backup.display()))
+                                .small()
+                                .color(palette.muted),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Открыть файл").clicked() {
+                            open_file = Some(issue.path.clone());
+                        }
+                        if let Some(backup) = &issue.backup
+                            && ui.button("Открыть .bak").clicked()
+                        {
+                            open_backup = Some(backup.clone());
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(if blocking {
+                        "Пока вы не подтвердите, Blazar не будет сохранять конфигурацию из интерфейса. Ваш файл и его копия сохранены."
+                    } else {
+                        "Blazar продолжит работу; резервная копия проблемного файла сохранена рядом с ним."
+                    })
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let label = if blocking {
+                        "Продолжить с настройками по умолчанию"
+                    } else {
+                        "Продолжить"
+                    };
+                    if ui.button(label).clicked() {
+                        proceed = true;
+                    }
+                });
+            });
+        if let Some(path) = open_file {
+            self.open_path(&path);
+        }
+        if let Some(path) = open_backup {
+            self.open_path(&path);
+        }
+        if proceed {
+            self.config_blocked = false;
+            self.config_issue_open = false;
+            self.notify(
+                "Работа продолжена с настройками по умолчанию. Файл не перезаписан до первого сохранения.",
+                false,
+            );
+        }
+    }
+
+    fn config_conflict_modal(&mut self, ctx: &egui::Context) {
+        if !self.config_conflict_open {
+            return;
+        }
+        let palette = self.palette_colors;
+        let mut reload = false;
+        let mut overwrite = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("blazar-config-conflict"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(
+                    RichText::new("config.toml изменён другим окном")
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Файл на диске изменился после загрузки. Выберите, что делать: перечитать чужие правки или перезаписать файл текущими настройками этого окна.",
+                    )
+                    .color(palette.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Перечитать с диска").clicked() {
+                        reload = true;
+                    }
+                    let overwrite_button = ui.add(
+                        egui::Button::new(
+                            RichText::new("Перезаписать").color(palette.on_accent()),
+                        )
+                        .fill(palette.danger),
+                    );
+                    if overwrite_button.clicked() {
+                        overwrite = true;
+                    }
+                });
+            });
+        if cancel {
+            self.config_conflict_open = false;
+            self.config_conflict_pending = None;
+        } else if reload {
+            self.reload_config_from_disk();
+        } else if overwrite {
+            self.force_overwrite_config();
+        }
+    }
+
+    fn close_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.close_confirm.clone() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let mut cancel = false;
+        let mut detach = false;
+        let mut terminate = false;
+        let target_title = match confirm.target {
+            CloseTarget::Pane(_) => "Закрыть панель?",
+            CloseTarget::Tab(_) => "Закрыть вкладку?",
+            CloseTarget::Window => "Закрыть Blazar?",
+        };
+        let has_screen = confirm.sessions.iter().any(|(_, _, screen)| *screen);
+        let mut dont_ask = confirm.dont_ask;
+        egui::Modal::new(egui::Id::unique("blazar-close-confirm"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new(target_title)
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Будут затронуты активные сессии ({}):",
+                        confirm.sessions.len()
+                    ))
+                    .color(palette.muted),
+                );
+                for (_, title, screen) in &confirm.sessions {
+                    ui.label(
+                        RichText::new(format!(
+                            "• {title}{}",
+                            if *screen { " (GNU screen)" } else { "" }
+                        ))
+                        .small()
+                        .color(palette.text),
+                    );
+                }
+                ui.add_space(6.0);
+                if has_screen {
+                    ui.label(
+                        RichText::new(
+                            "Для screen-сессий «Отсоединить» оставит процесс работать, «Завершить» остановит его.",
+                        )
+                        .small()
+                        .color(palette.muted),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut dont_ask,
+                    "Не спрашивать об этом в текущей сессии Blazar",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    if has_screen {
+                        let detach_button = ui.add(
+                            egui::Button::new(
+                                RichText::new("Отсоединить screen").color(palette.on_accent()),
+                            )
+                            .fill(palette.accent),
+                        );
+                        if detach_button.clicked() {
+                            detach = true;
+                        }
+                        if ui.button("Завершить все").clicked() {
+                            terminate = true;
+                        }
+                    } else {
+                        let close_button = ui.add(
+                            egui::Button::new(
+                                RichText::new("Закрыть").color(palette.on_accent()),
+                            )
+                            .fill(palette.danger),
+                        );
+                        if close_button.clicked() {
+                            terminate = true;
+                        }
+                    }
+                });
+            });
+        if cancel {
+            self.close_confirm = None;
+            return;
+        }
+        if detach || terminate {
+            let target = confirm.target;
+            self.skip_close_confirm = dont_ask;
+            self.close_confirm = None;
+            self.finish_close(target, detach);
+        } else if let Some(current) = self.close_confirm.as_mut() {
+            current.dont_ask = dont_ask;
+        }
+    }
+
+    fn dirty_guard_modal(&mut self, ctx: &egui::Context) {
+        let Some(guard) = self.dirty_guard.as_ref() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let title = guard.title.clone();
+        let message = guard.message.clone();
+        let can_save = guard.can_save;
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("blazar-dirty-guard"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new(format!("{title} · есть несохранённые изменения"))
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(&message).color(palette.muted));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Не сохранять").clicked() {
+                        discard = true;
+                    }
+                    if can_save {
+                        let save_button = ui.add(
+                            egui::Button::new(
+                                RichText::new("Сохранить").color(palette.on_accent()),
+                            )
+                            .fill(palette.accent),
+                        );
+                        if save_button.clicked() {
+                            save = true;
+                        }
+                    }
+                });
+            });
+        if cancel {
+            self.dirty_guard = None;
+        } else if save || discard {
+            self.resolve_dirty(save, false);
+        }
+    }
+
+    fn paste_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_paste.as_ref() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let lines = pending.lines;
+        let preview = pending.preview.clone();
+        let broadcast = self.broadcast;
+        let mut insert = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("blazar-paste-confirm"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(640.0);
+                ui.label(
+                    RichText::new("Подтвердите вставку")
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Вставляется {lines} строк(и).{}",
+                        if broadcast {
+                            " Включён синхронный ввод: текст уйдёт во все панели активной вкладки."
+                        } else {
+                            ""
+                        }
+                    ))
+                    .color(if broadcast {
+                        palette.danger
+                    } else {
+                        palette.muted
+                    }),
+                );
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(palette.field)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(preview.clone())
+                                        .monospace()
+                                        .small()
+                                        .color(palette.text),
+                                );
+                            });
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    let insert_button = ui.add(
+                        egui::Button::new(RichText::new("Вставить").color(palette.on_accent()))
+                            .fill(if broadcast {
+                                palette.danger
+                            } else {
+                                palette.accent
+                            }),
+                    );
+                    if insert_button.clicked() {
+                        insert = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_paste = None;
+        } else if insert && let Some(pending) = self.pending_paste.take() {
+            self.dispatch_input(pending.session_id, &pending.bytes);
+        }
+    }
+
+    fn confirm_dialog_modal(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.confirm_dialog.as_ref() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let title = dialog.title.clone();
+        let message = dialog.message.clone();
+        let confirm_label = dialog.confirm_label.clone();
+        let action = dialog.action.clone();
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("blazar-confirm"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(
+                    RichText::new(&title)
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(&message).color(palette.muted));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    let destructive = matches!(
+                        action,
+                        ConfirmAction::DeleteGroup(_)
+                            | ConfirmAction::MergeGroups { .. }
+                            | ConfirmAction::DeleteSavedTab(_)
+                            | ConfirmAction::ClearHistory
+                    );
+                    let button = ui.add(
+                        egui::Button::new(RichText::new(&confirm_label).color(palette.on_accent()))
+                            .fill(if destructive {
+                                palette.danger
+                            } else {
+                                palette.accent
+                            }),
+                    );
+                    if button.clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if cancel {
+            self.confirm_dialog = None;
+        } else if confirm {
+            self.confirm_dialog = None;
+            self.apply_confirm_action(action);
+        }
+    }
+
+    fn apply_confirm_action(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::DeleteGroup(name) => {
+                self.save_undo_snapshot(format!("удаление группы «{name}»"));
+                let mut new_cfg = self.cfg.clone();
+                new_cfg.groups.retain(|group| group != &name);
+                for profile in &mut new_cfg.profiles {
+                    if profile.group.as_deref() == Some(name.as_str()) {
+                        profile.group = None;
+                    }
+                }
+                match self.save_config_guarded(&new_cfg) {
+                    Ok(()) => {
+                        self.cfg = new_cfg;
+                        self.rebuild_profiles();
+                        if self.dashboard_group_filter.as_deref() == Some(name.as_str()) {
+                            self.dashboard_group_filter = None;
+                        }
+                        self.dashboard_notice = Some(Notice {
+                            text: format!("Группа «{name}» удалена, хосты остались без группы."),
+                            error: false,
+                        });
+                    }
+                    Err(err) => {
+                        self.undo = None;
+                        self.dashboard_notice = Some(Notice {
+                            text: err,
+                            error: true,
+                        });
+                    }
+                }
+            }
+            ConfirmAction::MergeGroups { from, to } => {
+                self.save_undo_snapshot(format!("объединение групп «{from}» и «{to}»"));
+                let mut new_cfg = self.cfg.clone();
+                for profile in &mut new_cfg.profiles {
+                    if profile.group.as_deref() == Some(from.as_str()) {
+                        profile.group = Some(to.clone());
+                    }
+                }
+                new_cfg.groups.retain(|group| group != &from);
+                match self.save_config_guarded(&new_cfg) {
+                    Ok(()) => {
+                        self.cfg = new_cfg;
+                        self.rebuild_profiles();
+                        if self.dashboard_group_filter.as_deref() == Some(from.as_str()) {
+                            self.dashboard_group_filter = Some(to.clone());
+                        }
+                        self.dashboard_notice = Some(Notice {
+                            text: format!("Группа «{from}» объединена с «{to}»."),
+                            error: false,
+                        });
+                    }
+                    Err(err) => {
+                        self.undo = None;
+                        self.dashboard_notice = Some(Notice {
+                            text: err,
+                            error: true,
+                        });
+                    }
+                }
+            }
+            ConfirmAction::DeleteSavedTab(id) => {
+                self.save_undo_snapshot("удаление сохранённой вкладки");
+                self.saved_tabs.retain(|saved| saved.id != id);
+                self.save_saved_tabs();
+                self.dashboard_notice = Some(Notice {
+                    text: "Сохранённая вкладка удалена.".into(),
+                    error: false,
+                });
+            }
+            ConfirmAction::ClearHistory => {
+                self.save_undo_snapshot("очистка истории");
+                let live: HashSet<u64> = self.sessions.keys().copied().collect();
+                self.archive
+                    .retain(|entry| live.contains(&entry.session_id));
+                self.save_archive_exact();
+                self.sessions_notice = Some(Notice {
+                    text: "История сессий очищена. Записи и логи не удалены.".into(),
+                    error: false,
+                });
+            }
+            ConfirmAction::OpenManager => {
+                self.open_manager(ManagerTab::Connections);
+            }
+        }
+    }
+
+    fn search_bar(&mut self, ctx: &egui::Context) {
+        if self.terminal_search.is_none() {
+            return;
+        }
+        let palette = self.palette_colors;
+        let mut close = false;
+        let mut next = false;
+        let mut prev = false;
+        {
+            let search = self.terminal_search.as_mut().expect("checked above");
+            egui::Area::new(egui::Id::unique("blazar-search"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::RIGHT_TOP, [-16.0, 56.0])
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.menu)
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .stroke(egui::Stroke::new(1.0, palette.border_control))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Поиск").small().color(palette.muted));
+                                let before = search.query.clone();
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut search.query)
+                                        .hint_text("строка в scrollback")
+                                        .desired_width(260.0),
+                                );
+                                if search.needs_focus {
+                                    response.request_focus();
+                                    search.needs_focus = false;
+                                }
+                                if response.changed() && before != search.query {
+                                    search.active = 0;
+                                }
+                                if response.lost_focus()
+                                    && ctx.input(|i| i.key_pressed(Key::Escape))
+                                {
+                                    close = true;
+                                }
+                                let total = search.matches.len();
+                                let label = if total == 0 {
+                                    "нет совпадений".to_owned()
+                                } else {
+                                    format!("{}/{}", search.active + 1, total)
+                                };
+                                ui.label(RichText::new(label).small().color(palette.muted));
+                                if ui.button("▲").clicked() {
+                                    prev = true;
+                                }
+                                if ui.button("▼").clicked() {
+                                    next = true;
+                                }
+                                if ui.button("Закрыть").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+        }
+        if close {
+            if let Some(mut search) = self.terminal_search.take() {
+                search.close();
+            }
+            self.focus_request = self.focused_session;
+        } else if next {
+            self.search_navigate(false);
+        } else if prev {
+            self.search_navigate(true);
+        }
+    }
+
+    fn toast_bar(&mut self, ctx: &egui::Context) {
+        let palette = self.palette_colors;
+        if let Some(until) = self.toast_until
+            && Instant::now() >= until
+        {
+            self.toast = None;
+            self.toast_until = None;
+        }
+        let toast = self.toast.clone();
+        let undo = self.undo.as_ref().map(|state| state.label.clone());
+        if toast.is_none() && undo.is_none() {
+            return;
+        }
+        let mut dismiss = false;
+        let mut open_events = false;
+        let mut undo_clicked = false;
+        egui::Area::new(egui::Id::unique("blazar-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -16.0])
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .stroke(egui::Stroke::new(1.0, palette.border_control))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(notice) = &toast {
+                                ui.label(RichText::new(&notice.text).color(if notice.error {
+                                    palette.danger
+                                } else {
+                                    palette.text
+                                }));
+                                if notice.error && ui.button("Подробнее").clicked() {
+                                    open_events = true;
+                                }
+                            }
+                            if let Some(label) = &undo {
+                                ui.label(
+                                    RichText::new(format!("Действие: {label}"))
+                                        .small()
+                                        .color(palette.muted),
+                                );
+                                if ui.button("Отменить").clicked() {
+                                    undo_clicked = true;
+                                }
+                            }
+                            if ui.button("×").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if undo_clicked {
+            self.undo_last_action();
+        }
+        if open_events {
+            self.show_events = true;
+            self.show_dashboard = false;
+        }
+        if dismiss {
+            self.toast = None;
+            self.undo = None;
+        }
     }
 
     fn open_dashboard(&mut self) {
@@ -2547,14 +4215,20 @@ impl BlazarApp {
     }
 
     fn probe_all_hosts(&mut self) {
-        let hosts: Vec<Profile> = self.cfg.profiles.clone();
+        let hosts: Vec<Profile> = self
+            .cfg
+            .profiles
+            .iter()
+            .filter(|profile| profile.kind == ProfileKind::Ssh)
+            .cloned()
+            .collect();
         for profile in hosts {
             self.start_probe(profile);
         }
     }
 
     fn start_probe(&mut self, profile: Profile) {
-        if profile.kind == ProfileKind::Ssh && profile.host.trim().is_empty() {
+        if profile.kind == ProfileKind::Local || profile.host.trim().is_empty() {
             return;
         }
         let name = profile.name.clone();
@@ -2564,7 +4238,7 @@ impl BlazarApp {
         self.probing.insert(name.clone());
         let previous = self.host_probes.get(&name).cloned().unwrap_or_default();
         self.host_probes.insert(
-            name.clone(),
+            name,
             HostProbe {
                 state: ProbeState::Checking,
                 checked_at: previous.checked_at,
@@ -2572,36 +4246,109 @@ impl BlazarApp {
                 metrics_error: previous.metrics_error,
             },
         );
-        let tx = self.probe_tx.clone();
-        let cfg = self.cfg.clone();
-        let data_dir = self.data_dir.clone();
-        std::thread::spawn(move || {
-            let state = probe_profile(&profile);
-            let (metrics_data, metrics_error) = if matches!(state, ProbeState::Online { .. }) {
-                match metrics::collect(&profile, &cfg, &data_dir) {
-                    Ok(metrics) => (Some(metrics), None),
-                    Err(err) => (None, Some(err)),
-                }
-            } else {
-                (None, None)
+        self.probe_queue.push_back(profile);
+        self.pump_probes();
+    }
+
+    fn pump_probes(&mut self) {
+        const MAX_CONCURRENT_PROBES: usize = 8;
+        while self.probe_running < MAX_CONCURRENT_PROBES {
+            let Some(profile) = self.probe_queue.pop_front() else {
+                break;
             };
-            let _ = tx.send((
-                name,
-                HostProbe {
-                    state,
-                    checked_at: Some(Local::now().format("%H:%M:%S").to_string()),
-                    metrics: metrics_data,
-                    metrics_error,
-                },
-            ));
-        });
+            self.probe_running += 1;
+            let tx = self.probe_tx.clone();
+            let jobs = self.metrics_jobs_tx.clone();
+            let epoch = self.probe_epoch;
+            let name = profile.name.clone();
+            thread::spawn(move || {
+                let state = probe_profile(&profile);
+                let online = matches!(state, ProbeState::Online { .. });
+                let checked_at = Some(Local::now().format("%H:%M:%S").to_string());
+                let _ = tx.send((
+                    epoch,
+                    name,
+                    HostProbe {
+                        state: state.clone(),
+                        checked_at: checked_at.clone(),
+                        metrics: None,
+                        metrics_error: None,
+                    },
+                ));
+                if online && profile.kind == ProfileKind::Ssh {
+                    let _ = jobs.send((epoch, profile, state));
+                }
+            });
+        }
+    }
+
+    fn pump_metrics(&mut self) {
+        const MAX_CONCURRENT_METRICS: usize = 4;
+        while self.metrics_running < MAX_CONCURRENT_METRICS {
+            let Some((epoch, profile, state)) = self.metrics_queue.pop_front() else {
+                break;
+            };
+            self.metrics_running += 1;
+            let tx = self.probe_tx.clone();
+            let cfg = self.cfg.clone();
+            let data_dir = self.data_dir.clone();
+            let name = profile.name.clone();
+            thread::spawn(move || {
+                let (metrics_data, metrics_error) =
+                    match metrics::collect(&profile, &cfg, &data_dir) {
+                        Ok(metrics) => (Some(metrics), None),
+                        Err(err) => (None, Some(err)),
+                    };
+                let _ = tx.send((
+                    epoch,
+                    name,
+                    HostProbe {
+                        state,
+                        checked_at: Some(Local::now().format("%H:%M:%S").to_string()),
+                        metrics: metrics_data,
+                        metrics_error,
+                    },
+                ));
+            });
+        }
     }
 
     fn poll_probes(&mut self) {
-        while let Ok((name, probe)) = self.probe_rx.try_recv() {
-            self.probing.remove(&name);
+        while let Ok((epoch, name, probe)) = self.probe_rx.try_recv() {
+            if epoch != self.probe_epoch {
+                // Stale result from a closed dashboard/filter change: drop it
+                // but keep concurrency counters accurate.
+                let is_metrics = probe.metrics.is_some() || probe.metrics_error.is_some();
+                if is_metrics {
+                    self.metrics_running = self.metrics_running.saturating_sub(1);
+                } else {
+                    self.probe_running = self.probe_running.saturating_sub(1);
+                }
+                self.probing.remove(&name);
+                continue;
+            }
+            let is_metrics = probe.metrics.is_some() || probe.metrics_error.is_some();
+            if is_metrics {
+                self.metrics_running = self.metrics_running.saturating_sub(1);
+            } else {
+                self.probe_running = self.probe_running.saturating_sub(1);
+                self.probing.remove(&name);
+            }
             self.host_probes.insert(name, probe);
         }
+        while let Ok((epoch, profile, state)) = self.metrics_jobs_rx.try_recv() {
+            if epoch == self.probe_epoch {
+                self.metrics_queue.push_back((epoch, profile, state));
+            }
+        }
+        self.pump_probes();
+        self.pump_metrics();
+    }
+
+    fn cancel_dashboard_probes(&mut self) {
+        self.probe_epoch = self.probe_epoch.wrapping_add(1);
+        self.probe_queue.clear();
+        self.metrics_queue.clear();
     }
 
     fn open_manager(&mut self, tab: ManagerTab) {
@@ -2708,7 +4455,8 @@ impl BlazarApp {
             &self.cfg.theme.name,
             self.cfg.general.ui_font_size,
         );
-        if let Err(err) = config::save_config(&self.config_dir, &self.cfg) {
+        let cfg_for_save = self.cfg.clone();
+        if let Err(err) = self.save_config_guarded(&cfg_for_save) {
             self.runtime.events.push(
                 "конфиг",
                 Level::Error,
@@ -2766,7 +4514,7 @@ impl BlazarApp {
                 new_cfg.profiles.len() - 1
             }
         };
-        match config::save_config(&self.config_dir, &new_cfg) {
+        match self.save_config_guarded(&new_cfg) {
             Ok(()) => {
                 let saved = new_cfg.profiles[new_index].clone();
                 self.cfg = new_cfg;
@@ -2823,7 +4571,7 @@ impl BlazarApp {
         let mut new_cfg = self.cfg.clone();
         let removed = new_cfg.profiles.remove(index);
         let removed_name = removed.name.clone();
-        match config::save_config(&self.config_dir, &new_cfg) {
+        match self.save_config_guarded(&new_cfg) {
             Ok(()) => {
                 self.cfg = new_cfg;
                 self.rebuild_profiles();
@@ -2902,9 +4650,10 @@ impl BlazarApp {
             .collect();
         let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::new();
         let mut drag_started_tab: Option<u64> = None;
+        let update_available = self.update_available_version();
 
         egui::Panel::top("blazar-top")
-            .exact_size(48.0)
+            .exact_size(design::scaled(design::HEIGHT_TOPBAR))
             .frame(
                 egui::Frame::NONE
                     .fill(palette.panel)
@@ -2937,7 +4686,8 @@ impl BlazarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().interact_size.y = 32.0;
+                ui.spacing_mut().interact_size.y =
+                    design::scaled(design::HEIGHT_TAB).max(28.0);
                 let available = ui.available_width();
                 let actions_width = 9.0 * 32.0 + 8.0 * 4.0;
                 let left_width = (available - actions_width - 8.0).max(220.0);
@@ -3001,6 +4751,20 @@ impl BlazarApp {
                                                     && ui.button("Сбросить имя").clicked()
                                                 {
                                                     cmds.push(Cmd::ResetTabTitle(*tab_id));
+                                                    egui::Popup::close_all(ui.ctx());
+                                                }
+                                                if ui.button("Переместить влево").clicked() {
+                                                    cmds.push(Cmd::MoveTab {
+                                                        tab_id: *tab_id,
+                                                        offset: -1,
+                                                    });
+                                                    egui::Popup::close_all(ui.ctx());
+                                                }
+                                                if ui.button("Переместить вправо").clicked() {
+                                                    cmds.push(Cmd::MoveTab {
+                                                        tab_id: *tab_id,
+                                                        offset: 1,
+                                                    });
                                                     egui::Popup::close_all(ui.ctx());
                                                 }
                                                 ui.separator();
@@ -3083,13 +4847,26 @@ impl BlazarApp {
                         }
                         ui.add_space(4.0);
                         ui.separator();
+                        let settings_tooltip = match &update_available {
+                            Some(version) => format!(
+                                "Настройки и горячие клавиши (Ctrl+,) · доступно обновление v{version}"
+                            ),
+                            None => "Настройки и горячие клавиши (Ctrl+,)".to_owned(),
+                        };
                         let settings = design::icon_button(
                             ui,
                             &palette,
                             design::Icon::Settings,
-                            self.show_settings,
-                            "Настройки и горячие клавиши (Ctrl+,)",
+                            self.show_settings || update_available.is_some(),
+                            &settings_tooltip,
                         );
+                        if update_available.is_some() {
+                            ui.painter().circle_filled(
+                                settings.rect.max - egui::vec2(6.0, 6.0),
+                                4.0,
+                                palette.accent,
+                            );
+                        }
                         if settings.clicked() {
                             cmds.push(Cmd::OpenSettings(SettingsTab::General));
                         }
@@ -3145,6 +4922,20 @@ impl BlazarApp {
                     });
                 });
             });
+        if let Some(drag_id) = self.dragging_tab
+            && let Some(position) = ui.ctx().input(|input| input.pointer.interact_pos())
+            && let Some((target_id, rect)) = tab_rects
+                .iter()
+                .find(|(id, rect)| *id != drag_id && rect.contains(position))
+                .cloned()
+        {
+            let _ = target_id;
+            let x = rect.max.x + 1.0;
+            ui.painter().line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+                egui::Stroke::new(2.0, palette.accent),
+            );
+        }
         self.tab_rects = tab_rects;
         if let Some(id) = drag_started_tab {
             self.dragging_tab = Some(id);
@@ -3167,10 +4958,16 @@ impl BlazarApp {
             && target_id != drag_id
         {
             let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
-            let from = self.tabs.iter().position(|tab| tab.id == drag_id);
-            let to = self.tabs.iter().position(|tab| tab.id == target_id);
-            if let (Some(from), Some(to)) = (from, to) {
-                self.tabs.swap(from, to);
+            if let Some(from) = self.tabs.iter().position(|tab| tab.id == drag_id) {
+                let moved = self.tabs.remove(from);
+                // Insert after the target tab, not swap: A onto C gives B C A D.
+                let target_pos = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == target_id)
+                    .map(|index| index + 1)
+                    .unwrap_or(self.tabs.len());
+                self.tabs.insert(target_pos, moved);
                 if let Some(active_id) = active_id {
                     self.active_tab = self
                         .tabs
@@ -3510,7 +5307,7 @@ impl BlazarApp {
             .and_then(|session| session.recording_path.clone());
 
         egui::Panel::bottom("blazar-status")
-            .exact_size(28.0)
+            .exact_size(design::scaled(design::HEIGHT_STATUSBAR).max(28.0))
             .frame(
                 egui::Frame::NONE
                     .fill(palette.panel)
@@ -3518,7 +5315,7 @@ impl BlazarApp {
             )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().interact_size.y = 20.0;
+                ui.spacing_mut().interact_size.y = 24.0;
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
                 ui.horizontal_centered(|ui| {
                     let session_id = self.active_session_id();
@@ -3664,7 +5461,20 @@ impl BlazarApp {
 
     fn events_panel(&self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
         let palette = self.palette_colors;
-        let events = self.events_for_active_tab();
+        let mut events = self.events_for_active_tab();
+        let app_events: Vec<crate::events::EventEntry> = self
+            .runtime
+            .events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.session_id.is_none())
+            .collect();
+        events.extend(app_events);
+        events.sort_by(|left, right| {
+            (&left.date, &left.time)
+                .cmp(&(&right.date, &right.time))
+                .then_with(|| left.text.cmp(&right.text))
+        });
         let count = events.len();
         let multi = self
             .tabs
@@ -3717,7 +5527,7 @@ impl BlazarApp {
                     });
                 });
                 ui.label(
-                    RichText::new("только активная вкладка")
+                    RichText::new("активная вкладка и события приложения")
                         .small()
                         .color(palette.muted),
                 );
@@ -3789,12 +5599,21 @@ impl BlazarApp {
                                     ui.horizontal_wrapped(|ui| {
                                         design::status_dot(ui, color);
                                         ui.label(
+                                            RichText::new(event.level.label()).small().color(color),
+                                        );
+                                        ui.label(
                                             RichText::new(&event.time)
                                                 .monospace()
                                                 .small()
                                                 .color(palette.muted),
                                         );
-                                        if multi && let Some(title) = &session_title {
+                                        if event.session_id.is_none() {
+                                            ui.label(
+                                                RichText::new("приложение")
+                                                    .small()
+                                                    .color(palette.warn),
+                                            );
+                                        } else if multi && let Some(title) = &session_title {
                                             ui.label(
                                                 RichText::new(title).small().color(palette.accent),
                                             );
@@ -4012,7 +5831,8 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_width(560.0);
+                let screen_width = ctx.content_rect().width();
+                ui.set_width(560.0_f32.min((screen_width - 96.0).max(320.0)));
                 let query_before = self.palette_query.clone();
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
@@ -4107,13 +5927,26 @@ impl BlazarApp {
             .as_deref()
             .map(|path| !path.trim().is_empty())
             .unwrap_or(general.include_ssh_config);
+        let old_auto_check = self.cfg.general.update_check_enabled;
         let mut new_cfg = self.cfg.clone();
         new_cfg.general = general.clone();
         new_cfg.scripts = scripts.clone();
         new_cfg.theme.name = theme_name.to_owned();
-        match config::save_config(&self.config_dir, &new_cfg) {
+        match self.save_config_guarded(&new_cfg) {
             Ok(()) => {
                 self.cfg = new_cfg;
+                if old_auto_check != self.cfg.general.update_check_enabled {
+                    self.update_service = UpdateService::start(
+                        self.runtime.ctx.clone(),
+                        update::current_version(),
+                        self.cfg.general.update_check_enabled,
+                    );
+                    self.update_check = None;
+                    self.update_checking = self.cfg.general.update_check_enabled;
+                    if self.cfg.general.update_check_enabled {
+                        self.update_service.check_now();
+                    }
+                }
                 self.rebuild_profiles();
                 self.palette_colors = Palette::for_theme(&self.cfg.theme.name);
                 self.theme = Theme::by_name(&self.cfg.theme.name);
@@ -4122,6 +5955,15 @@ impl BlazarApp {
                     &self.cfg.theme.name,
                     self.cfg.general.ui_font_size,
                 );
+                if let Err(err) = design::install_monospace_font(
+                    &self.runtime.ctx,
+                    &self.cfg.general.terminal_font_family,
+                ) {
+                    self.settings_notice = Some(Notice {
+                        text: err,
+                        error: true,
+                    });
+                }
                 self.settings_general = general;
                 self.settings_scripts = scripts;
                 self.settings_theme = self.cfg.theme.name.clone();
@@ -4289,6 +6131,7 @@ impl BlazarApp {
         let palette = self.palette_colors;
         let mut quick = self.quick_connect.clone();
         let mut notice = self.quick_notice.clone();
+        let original_quick = self.quick_connect.clone();
         let mut close = false;
         let mut connect: Option<QuickConnect> = None;
 
@@ -4302,12 +6145,16 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(520.0, 260.0));
+                ui.set_min_size(clamped_min_size(ui, 520.0, 260.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Новое подключение")
-                            .size(design::scaled(18.0))
-                            .color(palette.text),
+                        RichText::new(if quick != original_quick {
+                            "Новое подключение · не сохранено"
+                        } else {
+                            "Новое подключение"
+                        })
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
                     );
                     ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                         if design::icon_button(ui, &palette, design::Icon::Close, false, "Закрыть")
@@ -4402,7 +6249,7 @@ impl BlazarApp {
             }
         }
         if close {
-            self.show_quick_connect = false;
+            self.request_quick_close();
         }
     }
 
@@ -4496,6 +6343,11 @@ impl BlazarApp {
         let mut remove: Option<usize> = None;
         let mut run_one: Option<usize> = None;
         let mut run_selected = false;
+        let original_scripts = self.cfg.scripts.clone();
+        let automation_profiles = self.cfg.profiles.clone();
+        let automation_macros = self.cfg.macros.clone();
+        let automation_triggers = self.cfg.triggers.clone();
+        let mut open_config = false;
 
         egui::Modal::new(egui::Id::unique("blazar-scripts"))
             .backdrop_color(palette.scrim)
@@ -4507,12 +6359,16 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(780.0, 600.0));
+                ui.set_min_size(clamped_min_size(ui, 780.0, 600.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Скрипты")
-                            .size(design::scaled(18.0))
-                            .color(palette.text),
+                        RichText::new(if scripts != original_scripts {
+                            "Скрипты · не сохранено"
+                        } else {
+                            "Скрипты"
+                        })
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
                     );
                     ui.label(
                         RichText::new("список, редактор команд и запуск в терминале")
@@ -4675,8 +6531,7 @@ impl BlazarApp {
                                                                 } else {
                                                                     name
                                                                 })
-                                                                .color(palette.text)
-                                                                .strong(),
+                                                                .color(palette.text),
                                                             );
                                                             let description =
                                                                 script.description.trim();
@@ -4793,6 +6648,106 @@ impl BlazarApp {
                     });
                 ui.add_space(8.0);
                 ui.separator();
+                egui::CollapsingHeader::new(
+                    RichText::new(
+                        "Автоматизация: хуки, on_connect, макросы и триггеры (только чтение)",
+                    )
+                    .size(design::scaled(14.0))
+                    .color(palette.text),
+                )
+                .id_salt("blazar-automation-overview")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for profile in &automation_profiles {
+                        let hooks = [
+                            ("pre_connect", profile.hooks.pre_connect.as_deref()),
+                            ("post_connect", profile.hooks.post_connect.as_deref()),
+                            ("pre_disconnect", profile.hooks.pre_disconnect.as_deref()),
+                            ("post_disconnect", profile.hooks.post_disconnect.as_deref()),
+                        ];
+                        let has_hooks = hooks.iter().any(|(_, value)| value.is_some())
+                            || !profile.on_connect.is_empty();
+                        if !has_hooks {
+                            continue;
+                        }
+                        ui.label(
+                            RichText::new(format!("Профиль «{}»", profile.name))
+                                .color(palette.text)
+                                .small(),
+                        );
+                        for (name, value) in hooks {
+                            if let Some(value) = value {
+                                ui.label(
+                                    RichText::new(format!("  {name}: {value}"))
+                                        .monospace()
+                                        .small()
+                                        .color(palette.muted),
+                                );
+                            }
+                        }
+                        if !profile.on_connect.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "  on_connect: {} команд(ы)",
+                                    profile.on_connect.len()
+                                ))
+                                .small()
+                                .color(palette.muted),
+                            );
+                        }
+                    }
+                    if automation_macros.is_empty() && automation_triggers.is_empty() {
+                        ui.label(
+                            RichText::new("Макросы и триггеры не настроены.")
+                                .small()
+                                .color(palette.muted),
+                        );
+                    }
+                    for (index, macro_config) in automation_macros.iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Макрос {}. «{}»: {} команд(ы), raw: {}, задержка {} мс",
+                                index + 1,
+                                macro_config.name,
+                                macro_config.commands.len(),
+                                macro_config.raw.len(),
+                                macro_config.delay_ms
+                            ))
+                            .small()
+                            .color(palette.muted),
+                        )
+                        .on_hover_text(macro_config.commands.join("\n"));
+                    }
+                    for (index, trigger) in automation_triggers.iter().enumerate() {
+                        let valid = trigger.pattern.trim().is_empty()
+                            || regex::Regex::new(&trigger.pattern).is_ok();
+                        ui.label(
+                            RichText::new(format!(
+                                "Триггер {}. «{}»: {}",
+                                index + 1,
+                                trigger.name,
+                                if trigger.pattern.trim().is_empty() {
+                                    "шаблон не задан"
+                                } else if valid {
+                                    "regex корректен"
+                                } else {
+                                    "ОШИБКА regex — триггер не сработает"
+                                }
+                            ))
+                            .small()
+                            .color(if valid {
+                                palette.muted
+                            } else {
+                                palette.danger
+                            }),
+                        );
+                    }
+                    if ui.button("Открыть config.toml").clicked() {
+                        open_config = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
                 let selected_count = selected.iter().filter(|value| **value).count();
                 let can_run = target.is_some() && selected_count > 0;
                 ui.horizontal_wrapped(|ui| {
@@ -4834,7 +6789,7 @@ impl BlazarApp {
         if save {
             let mut new_cfg = self.cfg.clone();
             new_cfg.scripts = scripts.clone();
-            match config::save_config(&self.config_dir, &new_cfg) {
+            match self.save_config_guarded(&new_cfg) {
                 Ok(()) => {
                     self.cfg = new_cfg;
                     self.settings_scripts = self.cfg.scripts.clone();
@@ -4855,8 +6810,11 @@ impl BlazarApp {
                 }
             }
         }
+        if open_config {
+            self.open_path(&self.config_dir.join("config.toml"));
+        }
         if close {
-            self.show_scripts = false;
+            self.request_scripts_close();
         }
         if let Some(index) = run_one {
             self.run_scripts_in_terminal(target, &scripts, &[index]);
@@ -4876,6 +6834,10 @@ impl BlazarApp {
         }
         let palette = self.palette_colors;
         let mut tab = self.settings_tab;
+        let data_dir = self.data_dir.clone();
+        let original_general = self.cfg.general.clone();
+        let original_errors_scripts = self.cfg.scripts.clone();
+        let original_theme = self.cfg.theme.name.clone();
         let mut general = self.settings_general.clone();
         let scripts = self.settings_scripts.clone();
         let mut theme = self.settings_theme.clone();
@@ -4902,9 +6864,22 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(820.0, 580.0));
+                ui.set_min_size(clamped_min_size(ui, 820.0, 580.0));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Настройки").size(design::scaled(18.0)).color(palette.text));
+                    ui.label(
+                        RichText::new(
+                            if general != original_general
+                                || scripts != original_errors_scripts
+                                || theme != original_theme
+                            {
+                                "Настройки · не сохранено"
+                            } else {
+                                "Настройки"
+                            },
+                        )
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                    );
                     ui.add_space(16.0);
                     if ui
                         .selectable_label(tab == SettingsTab::General, "Общие")
@@ -5000,13 +6975,24 @@ impl BlazarApp {
                                 ui.label(RichText::new("Размер системных шрифтов").color(palette.muted).small());
                                 ui.add(
                                     egui::DragValue::new(&mut general.ui_font_size)
-                                        .range(9.0..=28.0)
+                                        .range(design::UI_FONT_MIN..=design::UI_FONT_MAX)
                                         .speed(0.5),
                                 );
                             });
                             ui.checkbox(
                                 &mut general.start_maximized,
                                 "Открывать развёрнутым на весь экран",
+                            );
+                            ui.checkbox(
+                                &mut general.update_check_enabled,
+                                "Автоматически проверять обновления (ручная проверка остаётся доступной)",
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "При отключённой автопроверке Blazar не обращается к GitHub сам; кнопка «Проверить обновления» продолжает работать.",
+                                )
+                                .small()
+                                .color(palette.muted),
                             );
                             ui.add_space(10.0);
                             ui.separator();
@@ -5081,6 +7067,25 @@ impl BlazarApp {
                                         .desired_width(360.0),
                                 );
                             });
+                            manager_field(
+                                ui,
+                                "Моноширинный шрифт терминала и редактора (пусто — встроенный)",
+                                &palette,
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut general.terminal_font_family)
+                                            .hint_text("/usr/share/fonts/.../UbuntuMono-Regular.ttf или Ubuntu Mono")
+                                            .desired_width(420.0),
+                                    );
+                                },
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Можно указать путь к .ttf/.otf или имя установленного семейства; если шрифт не найден, останется встроенный моноширинный.",
+                                )
+                                .small()
+                                .color(palette.muted),
+                            );
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Размер шрифта терминалов")
@@ -5113,7 +7118,59 @@ impl BlazarApp {
                             );
                             ui.checkbox(
                                 &mut general.terminal_syntax_highlighting,
-                                "Подсветка shell-команд и логов в терминале (работает и в SSH)",
+                                "Подсветка shell-команд в терминале (работает и в SSH)",
+                            );
+                            ui.checkbox(
+                                &mut general.output_syntax_highlighting,
+                                "Подсветка вывода и логов (в полноэкранных приложениях не применяется)",
+                            );
+                            ui.checkbox(
+                                &mut general.paste_guard,
+                                "Подтверждать многострочную вставку и вставку при синхронном вводе",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Таймаут скрипта в групповом прогоне, с")
+                                        .color(palette.muted)
+                                        .small(),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut general.script_timeout_secs)
+                                        .range(1..=3600)
+                                        .speed(5.0),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut general.notify_on_finish,
+                                "Уведомлять о завершении долгой команды в неактивной панели",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Порог уведомления, с")
+                                        .color(palette.muted)
+                                        .small(),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut general.notify_on_finish_secs)
+                                        .range(1..=3600)
+                                        .speed(5.0),
+                                );
+                            });
+                            let tic_ready = crate::session::screen_scroll_ready(&data_dir);
+                            ui.label(
+                                RichText::new(if tic_ready {
+                                    "screen-scroll: доступен (GNU screen и terminfo собраны)"
+                                } else if crate::session::screen_available_pub() {
+                                    "screen-scroll: недоступен — не найден tic (ncurses-bin) или не собрана terminfo. Установите ncurses-bin и перезапустите Blazar."
+                                } else {
+                                    "screen-scroll: недоступен — не найден GNU screen."
+                                })
+                                .small()
+                                .color(if tic_ready {
+                                    palette.success
+                                } else {
+                                    palette.warn
+                                }),
                             );
                             ui.add_space(10.0);
                             ui.separator();
@@ -5263,7 +7320,7 @@ impl BlazarApp {
                                             "Доступна версия v{}",
                                             release.version
                                         ))
-                                        .strong()
+
                                         .color(palette.accent),
                                     );
                                     if !release.name.trim().is_empty() {
@@ -5560,8 +7617,7 @@ impl BlazarApp {
             self.apply_settings(general, scripts, &theme);
         }
         if close {
-            self.show_settings = false;
-            self.focus_request = self.focused_session;
+            self.request_settings_close();
         }
     }
 
@@ -5574,7 +7630,6 @@ impl BlazarApp {
             ui.label(
                 RichText::new("История подключений")
                     .size(design::scaled(15.0))
-                    .strong()
                     .color(palette.text),
             );
             ui.label(
@@ -5687,13 +7742,13 @@ impl BlazarApp {
         let mut actions: Vec<DashboardAction> = Vec::new();
         let mut config_changed = false;
         let mut close = false;
+        let mut pending_confirm: Option<ConfirmDialog> = None;
 
-        ui.set_min_size(egui::vec2(1120.0, 680.0));
+        ui.set_min_size(clamped_min_size(ui, 1120.0, 680.0));
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Дашборд")
                     .size(design::scaled(20.0))
-                    .strong()
                     .color(palette.text),
             );
             ui.label(
@@ -5740,17 +7795,20 @@ impl BlazarApp {
         }
         ui.add_space(8.0);
 
-        let total = profiles.len();
-        let online = profiles
+        let ssh_profiles: Vec<&Profile> = profiles
+            .iter()
+            .filter(|profile| profile.kind == ProfileKind::Ssh)
+            .collect();
+        let total = ssh_profiles.len();
+        let online = ssh_profiles
             .iter()
             .filter(|profile| {
-                profile.kind == ProfileKind::Local
-                    || probes
-                        .get(&profile.name)
-                        .is_some_and(|probe| matches!(probe.state, ProbeState::Online { .. }))
+                probes
+                    .get(&profile.name)
+                    .is_some_and(|probe| matches!(probe.state, ProbeState::Online { .. }))
             })
             .count();
-        let offline = profiles
+        let offline = ssh_profiles
             .iter()
             .filter(|profile| {
                 probes
@@ -5770,9 +7828,9 @@ impl BlazarApp {
             if stat_card(
                 &mut columns[0],
                 &palette,
-                "Хосты",
+                "SSH-хосты",
                 total.to_string(),
-                "все подключения",
+                "без локальной оболочки",
                 palette.text,
                 status_filter == DashboardFilter::All,
             )
@@ -5783,9 +7841,9 @@ impl BlazarApp {
             if stat_card(
                 &mut columns[1],
                 &palette,
-                "Онлайн",
+                "TCP доступен",
                 online.to_string(),
-                "доступны по сети",
+                "порт отвечает",
                 palette.success,
                 status_filter == DashboardFilter::Online,
             )
@@ -5796,9 +7854,9 @@ impl BlazarApp {
             if stat_card(
                 &mut columns[2],
                 &palette,
-                "Офлайн",
+                "TCP недоступен",
                 offline.to_string(),
-                "нет соединения",
+                "порт не отвечает",
                 if offline > 0 {
                     palette.danger
                 } else {
@@ -6028,14 +8086,17 @@ impl BlazarApp {
             let status_ok = match status_filter {
                 DashboardFilter::All => true,
                 DashboardFilter::Online => {
-                    profile.kind == ProfileKind::Local
-                        || probes
+                    profile.kind == ProfileKind::Ssh
+                        && probes
                             .get(&profile.name)
                             .is_some_and(|probe| matches!(probe.state, ProbeState::Online { .. }))
                 }
-                DashboardFilter::Offline => probes
-                    .get(&profile.name)
-                    .is_some_and(|probe| matches!(probe.state, ProbeState::Offline(_))),
+                DashboardFilter::Offline => {
+                    profile.kind == ProfileKind::Ssh
+                        && probes
+                            .get(&profile.name)
+                            .is_some_and(|probe| matches!(probe.state, ProbeState::Offline(_)))
+                }
                 DashboardFilter::WithSessions => {
                     live_by_host.get(&profile.name).copied().unwrap_or(0) > 0
                         || saved_by_host.get(&profile.name).copied().unwrap_or(0) > 0
@@ -6105,7 +8166,7 @@ impl BlazarApp {
                                         ui.label(
                                             RichText::new(group.as_deref().unwrap_or("Без группы"))
                                                 .size(design::scaled(16.0))
-                                                .strong()
+
                                                 .color(palette.text),
                                         );
                                         ui.label(
@@ -6118,25 +8179,18 @@ impl BlazarApp {
                                                 EguiLayout::right_to_left(Align::Center),
                                                 |ui| {
                                                     if ui.button("Удалить группу").clicked() {
-                                                        groups.retain(|item| item != group_name);
-                                                        for profile in profiles.iter_mut() {
-                                                            if profile.group.as_deref()
-                                                                == Some(group_name.as_str())
-                                                            {
-                                                                profile.group = None;
-                                                            }
-                                                        }
-                                                        if group_filter.as_deref()
-                                                            == Some(group_name.as_str())
-                                                        {
-                                                            group_filter = None;
-                                                        }
-                                                        config_changed = true;
-                                                        notice = Some(Notice {
-                                                            text: format!(
-                                                                "Группа «{group_name}» удалена, хосты остались без группы."
+                                                        pending_confirm = Some(ConfirmDialog {
+                                                            title: format!(
+                                                                "Удалить группу «{group_name}»?"
                                                             ),
-                                                            error: false,
+                                                            message: format!(
+                                                                "Группа «{group_name}» будет удалена без возможности быстрого восстановления; {} хост(ов) останутся без группы. После подтверждения доступна отмена в уведомлении.",
+                                                                hosts.len()
+                                                            ),
+                                                            confirm_label: "Удалить группу".into(),
+                                                            action: ConfirmAction::DeleteGroup(
+                                                                group_name.clone(),
+                                                            ),
                                                         });
                                                     }
                                                     if ui.button("Выделить").clicked() {
@@ -6163,29 +8217,19 @@ impl BlazarApp {
                                                         }
                                                         for target in targets {
                                                             if ui.button(format!("с «{target}»")).clicked() {
-                                                                for profile in profiles.iter_mut() {
-                                                                    if profile.group.as_deref()
-                                                                        == Some(group_name.as_str())
-                                                                    {
-                                                                        profile.group =
-                                                                            Some(target.clone());
-                                                                    }
-                                                                }
-                                                                groups.retain(|item| {
-                                                                    item != group_name
-                                                                });
-                                                                if group_filter.as_deref()
-                                                                    == Some(group_name.as_str())
-                                                                {
-                                                                    group_filter =
-                                                                        Some(target.clone());
-                                                                }
-                                                                config_changed = true;
-                                                                notice = Some(Notice {
-                                                                    text: format!(
-                                                                        "Группа «{group_name}» объединена с «{target}»."
+                                                                pending_confirm = Some(ConfirmDialog {
+                                                                    title: format!(
+                                                                        "Объединить «{group_name}» с «{target}»?"
                                                                     ),
-                                                                    error: false,
+                                                                    message: format!(
+                                                                        "{} хост(ов) из «{group_name}» перейдут в «{target}», группа «{group_name}» исчезнет. Объединение необратимо, но доступна отмена в уведомлении.",
+                                                                        hosts.len()
+                                                                    ),
+                                                                    confirm_label: "Объединить".into(),
+                                                                    action: ConfirmAction::MergeGroups {
+                                                                        from: group_name.clone(),
+                                                                        to: target.clone(),
+                                                                    },
                                                                 });
                                                                 egui::Popup::close_all(ui.ctx());
                                                             }
@@ -6361,7 +8405,7 @@ impl BlazarApp {
                                                                 }
                                                                 ui.label(
                                                                     RichText::new(&host.name)
-                                                                        .strong()
+
                                                                         .color(palette.text),
                                                                 );
                                                             });
@@ -6591,7 +8635,7 @@ impl BlazarApp {
                         ui.label(
                             RichText::new("Сохранённые вкладки")
                                 .size(design::scaled(16.0))
-                                .strong()
+
                                 .color(palette.text),
                         );
                         ui.label(
@@ -6618,7 +8662,7 @@ impl BlazarApp {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(&saved.name)
-                                                    .strong()
+
                                                     .color(palette.text),
                                             );
                                             ui.label(
@@ -6664,12 +8708,18 @@ impl BlazarApp {
         self.dashboard_renaming_group = renaming;
         self.dashboard_rename_text = rename_text;
         self.dashboard_notice = notice;
+        if let Some(dialog) = pending_confirm {
+            self.confirm_dialog = Some(dialog);
+        }
         self.show_dashboard = !close;
+        if close {
+            self.cancel_dashboard_probes();
+        }
         if config_changed {
             let mut new_cfg = self.cfg.clone();
             new_cfg.profiles = profiles;
             new_cfg.groups = groups;
-            if let Err(err) = config::save_config(&self.config_dir, &new_cfg) {
+            if let Err(err) = self.save_config_guarded(&new_cfg) {
                 self.dashboard_notice = Some(Notice {
                     text: err,
                     error: true,
@@ -6730,8 +8780,20 @@ impl BlazarApp {
                     }
                 }
                 DashboardAction::DeleteSavedTab(id) => {
-                    self.saved_tabs.retain(|saved| saved.id != id);
-                    self.save_saved_tabs();
+                    let name = self
+                        .saved_tabs
+                        .iter()
+                        .find(|saved| saved.id == id)
+                        .map(|saved| saved.name.clone())
+                        .unwrap_or_else(|| "сохранённая вкладка".to_owned());
+                    self.confirm_dialog = Some(ConfirmDialog {
+                        title: "Удалить сохранённую вкладку?".into(),
+                        message: format!(
+                            "Раскладка «{name}» будет удалена из сохранённых. После подтверждения доступна отмена в уведомлении."
+                        ),
+                        confirm_label: "Удалить вкладку".into(),
+                        action: ConfirmAction::DeleteSavedTab(id),
+                    });
                 }
             }
         }
@@ -6744,6 +8806,7 @@ impl BlazarApp {
         if !self.show_sessions {
             return;
         }
+        self.reconcile_archive_with_sessions();
         let palette = self.palette_colors;
         let mut active_sessions: Vec<SessionRow> = self
             .sessions
@@ -6780,10 +8843,24 @@ impl BlazarApp {
             .map(|profile| profile.name.clone())
             .collect();
         let screen_available = crate::session::screen_available_pub();
+        let live_screens: HashSet<String> = self
+            .sessions
+            .values()
+            .filter_map(|session| session.screen_name.clone())
+            .collect();
+        let history_screen_exists: HashMap<String, bool> = history
+            .iter()
+            .filter_map(|entry| entry.screen.clone())
+            .map(|screen| {
+                let exists = crate::session::screen_session_exists_named(&screen);
+                (screen, exists)
+            })
+            .collect();
         let mut notice = self.sessions_notice.clone();
         let mut close = false;
         let mut focus: Option<u64> = None;
         let mut close_session: Option<u64> = None;
+        let mut detach_session: Option<u64> = None;
         let mut repeat_profile: Option<String> = None;
         let mut resume_screen: Option<(String, String)> = None;
         let mut open_dir: Option<PathBuf> = None;
@@ -6801,7 +8878,7 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(920.0, 600.0));
+                ui.set_min_size(clamped_min_size(ui, 920.0, 600.0));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Сессии").size(design::scaled(18.0)).color(palette.text));
                     ui.add_space(12.0);
@@ -6889,7 +8966,14 @@ impl BlazarApp {
                                         ui.with_layout(
                                             EguiLayout::right_to_left(Align::Center),
                                             |ui| {
-                                                if ui.button("Закрыть").clicked() {
+                                                if row.screen.is_some() {
+                                                    if ui.button("Завершить").clicked() {
+                                                        close_session = Some(row.id);
+                                                    }
+                                                    if ui.button("Отсоединить").clicked() {
+                                                        detach_session = Some(row.id);
+                                                    }
+                                                } else if ui.button("Закрыть").clicked() {
                                                     close_session = Some(row.id);
                                                 }
                                                 if ui.button("Показать").clicked() {
@@ -7007,22 +9091,54 @@ impl BlazarApp {
                                                 .color(palette.warn),
                                             );
                                         }
+                                        if let Some(status) = &entry.status {
+                                            ui.label(
+                                                RichText::new(status)
+                                                    .small()
+                                                    .color(if status.contains("прервано")
+                                                        || status.contains("не найден")
+                                                    {
+                                                        palette.danger
+                                                    } else {
+                                                        palette.muted
+                                                    }),
+                                            );
+                                        }
                                         ui.with_layout(
                                             EguiLayout::right_to_left(Align::Center),
                                             |ui| {
-                                                if screen_available
-                                                    && let Some(screen) = &entry.screen
-                                                    && ui
-                                                        .button("Продолжить")
-                                                        .on_hover_text(
-                                                            "Подключиться к той же сессии screen",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    resume_screen = Some((
-                                                        entry.profile.clone(),
-                                                        screen.clone(),
-                                                    ));
+                                                if let Some(screen) = &entry.screen {
+                                                    if live_screens.contains(screen) {
+                                                        ui.label(
+                                                            RichText::new("уже открыта")
+                                                                .small()
+                                                                .color(palette.muted),
+                                                        );
+                                                    } else if screen_available
+                                                        && history_screen_exists
+                                                            .get(screen)
+                                                            .copied()
+                                                            .unwrap_or(false)
+                                                    {
+                                                        if ui
+                                                            .button("Продолжить")
+                                                            .on_hover_text(
+                                                                "Подключиться к той же сессии screen",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            resume_screen = Some((
+                                                                entry.profile.clone(),
+                                                                screen.clone(),
+                                                            ));
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("screen не найден")
+                                                                .small()
+                                                                .color(palette.danger),
+                                                        );
+                                                    }
                                                 }
                                                 if profile_names
                                                     .iter()
@@ -7070,13 +9186,15 @@ impl BlazarApp {
             });
 
         self.sessions_notice = notice.take();
-        if clear_history {
-            self.archive
-                .retain(|entry| live_ids.contains(&entry.session_id));
-            self.save_archive_exact();
-            self.sessions_notice = Some(Notice {
-                text: "История сессий очищена.".into(),
-                error: false,
+        if clear_history && self.confirm_dialog.is_none() {
+            self.confirm_dialog = Some(ConfirmDialog {
+                title: "Очистить историю сессий?".into(),
+                message: format!(
+                    "Из истории будет удалено записей: {}. Файлы записей и логи останутся на диске; активные сессии не затрагиваются.",
+                    history.len()
+                ),
+                confirm_label: "Очистить историю".into(),
+                action: ConfirmAction::ClearHistory,
             });
         }
         if let Some(path) = open_dir {
@@ -7097,17 +9215,22 @@ impl BlazarApp {
         if let Some(id) = close_session {
             cmds.push(Cmd::ClosePane(id));
         }
+        if let Some(id) = detach_session {
+            self.shutdown_session_with_mode(id, true);
+            self.sessions_notice = Some(Notice {
+                text: "Сессия screen отсоединена, процесс продолжает работу.".into(),
+                error: false,
+            });
+        }
         if let Some((profile_name, screen_name)) = resume_screen {
-            if self
-                .resume_screen_session(&profile_name, &screen_name)
-                .is_some()
-            {
-                self.show_sessions = false;
-            } else {
-                self.sessions_notice = Some(Notice {
-                    text: "Не удалось продолжить сессию: профиль не найден.".into(),
-                    error: true,
-                });
+            match self.resume_screen_session(&profile_name, &screen_name) {
+                Ok(_) => self.show_sessions = false,
+                Err(err) => {
+                    self.sessions_notice = Some(Notice {
+                        text: err,
+                        error: true,
+                    });
+                }
             }
         }
         if let Some(name) = repeat_profile
@@ -7248,7 +9371,7 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(820.0, 590.0));
+                ui.set_min_size(clamped_min_size(ui, 820.0, 590.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Массовое развёртывание ключа")
@@ -7533,12 +9656,16 @@ impl BlazarApp {
                     .stroke(egui::Stroke::new(1.0, palette.border)),
             )
             .show(ctx, |ui| {
-                ui.set_min_size(egui::vec2(900.0, 600.0));
+                ui.set_min_size(clamped_min_size(ui, 900.0, 600.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Подключения и ключи")
-                            .size(design::scaled(18.0))
-                            .color(palette.text),
+                        RichText::new(if draft.as_ref().is_some_and(HostDraft::is_dirty) {
+                            "Подключения и ключи · не сохранено"
+                        } else {
+                            "Подключения и ключи"
+                        })
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
                     );
                     ui.add_space(16.0);
                     if ui
@@ -8423,16 +10550,21 @@ impl BlazarApp {
         self.manager_key_reveal_private = reveal_private;
         self.keygen = keygen;
         if let Some(selection) = select_host {
-            self.manager_draft = match selection {
-                Some(index) => self
-                    .cfg
-                    .profiles
-                    .get(index)
-                    .map(|profile| HostDraft::from_profile(index, profile)),
-                None => Some(HostDraft::new()),
-            };
-            self.manager_notice = None;
-            self.manager_delete_confirm = false;
+            let dirty = draft.as_ref().is_some_and(HostDraft::is_dirty);
+            let same = draft.as_ref().is_some_and(|item| item.index == selection);
+            if dirty && !same {
+                if let Some(current) = draft {
+                    self.manager_draft = Some(current);
+                }
+                self.dirty_guard = Some(DirtyGuard {
+                    title: "Подключения".into(),
+                    message: "В форме подключения есть несохранённые изменения.".into(),
+                    action: DirtyAction::ManagerSelect(selection),
+                    can_save: true,
+                });
+            } else {
+                self.select_manager_index(selection);
+            }
         } else {
             self.manager_draft = draft;
         }
@@ -8447,7 +10579,7 @@ impl BlazarApp {
                     profile.identity = identity.clone();
                 }
             }
-            match config::save_config(&self.config_dir, &new_cfg) {
+            match self.save_config_guarded(&new_cfg) {
                 Ok(()) => {
                     self.cfg = new_cfg;
                     self.rebuild_profiles();
@@ -8494,49 +10626,134 @@ impl BlazarApp {
             self.manager_delete();
         }
         if close {
-            self.show_manager = false;
-            self.focus_request = self.focused_session;
+            self.request_manager_close();
         }
+    }
+
+    fn dir_is_nonempty(path: &std::path::Path) -> bool {
+        std::fs::read_dir(path)
+            .map(|entries| entries.flatten().next().is_some())
+            .unwrap_or(false)
     }
 
     fn export_window(&mut self, ctx: &egui::Context, cmds: &mut Vec<Cmd>) {
         if !self.show_export {
             return;
         }
-        let mut open = true;
+        let palette = self.palette_colors;
+        let mut close = false;
+        let mut export = false;
         let mut needs_focus = self.export_needs_focus;
-        egui::Window::new("Экспорт доказательств")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(560.0)
+        let existing_dir = config::expand_tilde(&self.export_dir);
+        let nonempty = Self::dir_is_nonempty(&existing_dir);
+        egui::Modal::new(egui::Id::unique("blazar-export"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
             .show(ctx, |ui| {
-                ui.label("Каталог для экспорта:");
+                ui.set_min_width(560.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Экспорт доказательств")
+                            .size(design::scaled(18.0))
+                            .color(palette.text),
+                    );
+                    ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Каталог для экспорта:").color(palette.muted));
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.export_dir).desired_width(f32::INFINITY),
+                    egui::TextEdit::singleline(&mut self.export_dir)
+                        .desired_width(f32::INFINITY),
                 );
                 if needs_focus {
                     response.request_focus();
                     needs_focus = false;
                 }
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("В архиве сессий: {}.", self.archive.len()))
-                        .weak()
-                        .small(),
+                        .small()
+                        .color(palette.muted),
                 );
-                ui.add_space(6.0);
-                if ui.button("Экспортировать").clicked() {
-                    cmds.push(Cmd::Export(self.export_dir.clone()));
+                if nonempty {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Каталог уже существует и не пуст. manifest.json и events.log в нём могут быть перезаписаны.",
+                        )
+                        .small()
+                        .color(palette.warn),
+                    );
+                    ui.checkbox(
+                        &mut self.export_ack_existing,
+                        "Экспортировать в этот непустой каталог",
+                    );
                 }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Записи терминала, снимки экрана и events.log могут содержать введённые секреты (пароли, токены, приватные данные). Проверьте пакет перед отправкой.",
+                    )
+                    .small()
+                    .color(palette.danger),
+                );
+                ui.checkbox(
+                    &mut self.export_ack_secrets,
+                    "Я проверил(а), что в пакете нет лишних секретов и данных",
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "В экспорт попадут все события events-*.log из каталога данных и текущего окна, записи сессий из истории, живой снимок экрана и manifest.json с SHA-256.",
+                    )
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                let can_export =
+                    self.export_ack_secrets && (!nonempty || self.export_ack_existing);
+                ui.horizontal(|ui| {
+                    let button = ui.add_enabled(
+                        can_export,
+                        egui::Button::new(
+                            RichText::new("Экспортировать").color(palette.on_accent()),
+                        )
+                        .fill(palette.accent),
+                    );
+                    if button.clicked() {
+                        export = true;
+                    }
+                    if !can_export {
+                        ui.label(
+                            RichText::new("Отметьте подтверждение, чтобы продолжить.")
+                                .small()
+                                .color(palette.muted),
+                        );
+                    }
+                });
                 if let Some(status) = &self.export_status {
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.label(status);
+                    ui.label(RichText::new(status).small().color(palette.text));
                 }
             });
-        self.show_export = open;
         self.export_needs_focus = needs_focus;
-        if !self.show_export {
+        if close {
+            self.show_export = false;
             self.focus_request = self.focused_session;
+        }
+        if export {
+            cmds.push(Cmd::Export(self.export_dir.clone()));
         }
     }
 
@@ -8548,7 +10765,10 @@ impl BlazarApp {
             .values()
             .map(|session| (session.id, session.screen_text()))
             .collect();
-        let events = self.runtime.events.snapshot();
+        let events = crate::events::collect_events(
+            &self.data_dir.join("events"),
+            &self.runtime.events.snapshot(),
+        );
         match crate::evidence::export_evidence(&dir, &self.archive, &screens, &events) {
             Ok(stats) => {
                 let status = format!(
@@ -8672,10 +10892,11 @@ impl BlazarApp {
             self.runtime.events.push("скрипты", Level::Warn, notice);
             return;
         }
-        let combined = compose_script_commands(&scripts);
-        let mut started = 0usize;
+        self.script_runs.clear();
+        self.run_queue.clear();
+        let mut rows = Vec::new();
         for name in host_names {
-            let Some(mut profile) = self
+            let Some(profile) = self
                 .cfg
                 .profiles
                 .iter()
@@ -8684,37 +10905,279 @@ impl BlazarApp {
             else {
                 continue;
             };
-            let delay = profile
-                .on_connect_delay_ms
-                .unwrap_or(self.cfg.general.post_connect_delay_ms);
-            profile.on_connect = vec![combined.clone()];
-            profile.on_connect_delay_ms = Some(delay.max(600));
-            let title = format!("Скрипты: {name}");
-            if self.create_tab_with_profile(&profile, &title).is_some() {
-                started += 1;
-                self.runtime.events.push(
-                    name,
-                    Level::Info,
-                    format!(
-                        "запуск скриптов: {}",
-                        scripts
-                            .iter()
-                            .map(|script| script.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                );
+            for script in &scripts {
+                let script_name = if script.name.trim().is_empty() {
+                    "Скрипт".to_owned()
+                } else {
+                    script.name.trim().to_owned()
+                };
+                let index = rows.len();
+                rows.push(ScriptRun {
+                    id: self.next_run_id,
+                    host: name.clone(),
+                    script: script_name.clone(),
+                    status: "в очереди".to_owned(),
+                    exit_code: None,
+                    duration_ms: None,
+                    log: None,
+                    error: None,
+                    started: Local::now().format("%H:%M:%S").to_string(),
+                });
+                self.next_run_id += 1;
+                self.run_queue.push_back((
+                    index,
+                    profile.clone(),
+                    script_name,
+                    script.command.clone(),
+                ));
             }
         }
-        let text = if started == 0 {
-            "Не удалось запустить скрипты: хосты не найдены.".to_owned()
-        } else {
-            format!("Скрипты запущены на {started} хост(ах).")
-        };
-        self.dashboard_notice = Some(Notice {
-            text,
-            error: started == 0,
+        if rows.is_empty() {
+            self.dashboard_notice = Some(Notice {
+                text: "Не удалось запустить скрипты: хосты не найдены.".into(),
+                error: true,
+            });
+            return;
+        }
+        let total = rows.len();
+        self.script_runs = rows;
+        self.show_run_results = true;
+        self.run_notice = Some(Notice {
+            text: format!(
+                "Групповой прогон: {total} задач(и). Результаты появятся по мере выполнения."
+            ),
+            error: false,
         });
+        self.runtime.events.push(
+            "скрипты",
+            Level::Info,
+            format!("групповой прогон запущен: {total} задач(и)"),
+        );
+        self.pump_script_runs();
+    }
+
+    fn pump_script_runs(&mut self) {
+        const MAX_CONCURRENT_RUNS: usize = 8;
+        while self.run_running < MAX_CONCURRENT_RUNS {
+            let Some((index, profile, script_name, command)) = self.run_queue.pop_front() else {
+                break;
+            };
+            self.run_running += 1;
+            if let Some(row) = self.script_runs.get_mut(index) {
+                row.status = "выполняется".to_owned();
+            }
+            let tx = self.run_tx.clone();
+            let cfg = self.cfg.clone();
+            let data_dir = self.data_dir.clone();
+            let timeout = self.cfg.general.script_timeout_secs.max(1);
+            thread::spawn(move || {
+                let outcome = execute_group_script(
+                    &profile,
+                    &cfg,
+                    &data_dir,
+                    &script_name,
+                    &command,
+                    timeout,
+                );
+                let _ = tx.send((index, outcome));
+            });
+        }
+    }
+
+    fn poll_script_runs(&mut self) {
+        while let Ok((index, outcome)) = self.run_rx.try_recv() {
+            self.run_running = self.run_running.saturating_sub(1);
+            if let Some(row) = self.script_runs.get_mut(index) {
+                row.exit_code = outcome.exit_code;
+                row.duration_ms = Some(outcome.duration_ms);
+                row.log = outcome.log;
+                row.error = outcome.error.clone();
+                row.status = if outcome.timed_out {
+                    "таймаут".to_owned()
+                } else if outcome.error.is_some() {
+                    "ошибка".to_owned()
+                } else if outcome.exit_code == Some(0) {
+                    "ok".to_owned()
+                } else {
+                    "fail".to_owned()
+                };
+            }
+        }
+        self.pump_script_runs();
+    }
+
+    fn run_results_window(&mut self, ctx: &egui::Context) {
+        if !self.show_run_results {
+            return;
+        }
+        let palette = self.palette_colors;
+        let mut close = false;
+        let mut export = false;
+        let rows = self.script_runs.clone();
+        let notice = self.run_notice.clone();
+        let can_export = !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| row.status != "в очереди" && row.status != "выполняется");
+        egui::Modal::new(egui::Id::unique("blazar-run-results"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_size(clamped_min_size(ui, 820.0, 520.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Результаты группового прогона")
+                            .size(design::scaled(18.0))
+                            .color(palette.text),
+                    );
+                    ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                        let button =
+                            ui.add_enabled(can_export, egui::Button::new("Сохранить JSON"));
+                        if button.clicked() {
+                            export = true;
+                        }
+                    });
+                });
+                if let Some(notice) = &notice {
+                    ui.label(RichText::new(&notice.text).small().color(if notice.error {
+                        palette.danger
+                    } else {
+                        palette.muted
+                    }));
+                }
+                ui.separator();
+                egui::ScrollArea::both()
+                    .id_salt("blazar-run-results-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("blazar-run-results-grid")
+                            .num_columns(6)
+                            .striped(true)
+                            .spacing(egui::vec2(12.0, 6.0))
+                            .show(ui, |ui| {
+                                for title in ["Хост", "Скрипт", "Статус", "Код", "Время", "Лог"]
+                                {
+                                    ui.label(RichText::new(title).small().color(palette.muted));
+                                }
+                                ui.end_row();
+                                for row in &rows {
+                                    ui.label(RichText::new(&row.host).small().color(palette.text));
+                                    ui.label(
+                                        RichText::new(&row.script).small().color(palette.text),
+                                    );
+                                    let color = match row.status.as_str() {
+                                        "ok" => palette.success,
+                                        "fail" | "таймаут" | "ошибка" => {
+                                            palette.danger
+                                        }
+                                        _ => palette.muted,
+                                    };
+                                    ui.label(RichText::new(&row.status).small().color(color));
+                                    ui.label(
+                                        RichText::new(
+                                            row.exit_code
+                                                .map(|code| code.to_string())
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        )
+                                        .monospace()
+                                        .small()
+                                        .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            row.duration_ms
+                                                .map(|ms| format!("{:.1} с", ms as f64 / 1000.0))
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        )
+                                        .monospace()
+                                        .small()
+                                        .color(palette.text),
+                                    );
+                                    if let Some(log) = &row.log {
+                                        if ui.button("Открыть").clicked() {
+                                            let _ = std::process::Command::new("xdg-open")
+                                                .arg(log)
+                                                .stdin(Stdio::null())
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null())
+                                                .spawn();
+                                        }
+                                    } else if let Some(error) = &row.error {
+                                        ui.label(
+                                            RichText::new(error).small().color(palette.danger),
+                                        )
+                                        .on_hover_text(error);
+                                    } else {
+                                        ui.label(RichText::new("—").small().color(palette.muted));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Параллелизм: до 8 задач, таймаут одного скрипта: {} с.",
+                        self.cfg.general.script_timeout_secs
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
+            });
+        if close {
+            self.show_run_results = false;
+        }
+        if export {
+            self.save_run_results();
+        }
+    }
+
+    fn save_run_results(&mut self) {
+        let dir = self
+            .data_dir
+            .join("evidence")
+            .join(format!("runs-{}", Local::now().format("%Y%m%d-%H%M%S")));
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "app": "blazar",
+            "version": env!("CARGO_PKG_VERSION"),
+            "generated_at": Local::now().to_rfc3339(),
+            "timeout_secs": self.cfg.general.script_timeout_secs,
+            "runs": self.script_runs.iter().map(|row| serde_json::json!({
+                "id": row.id,
+                "host": row.host,
+                "script": row.script,
+                "status": row.status,
+                "exit_code": row.exit_code,
+                "duration_ms": row.duration_ms,
+                "log": row.log.as_ref().map(|path| path.display().to_string()),
+                "error": row.error,
+                "started": row.started,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap_or_default();
+        match config::write_private_atomic(&dir.join("script-runs.json"), &text) {
+            Ok(()) => {
+                self.run_notice = Some(Notice {
+                    text: format!("Результаты сохранены: {}", dir.display()),
+                    error: false,
+                });
+            }
+            Err(err) => {
+                self.run_notice = Some(Notice {
+                    text: format!("Не удалось сохранить результаты: {err}"),
+                    error: true,
+                });
+            }
+        }
     }
 
     fn run_macro(&mut self, index: usize) {
@@ -8802,6 +11265,29 @@ impl BlazarApp {
                     session.write_user_input(&bytes);
                 }
             }
+            TermAction::Paste {
+                session_id,
+                bytes,
+                multiline,
+                lines,
+            } => {
+                if self.cfg.general.paste_guard && (multiline || self.broadcast) {
+                    let preview: String = String::from_utf8_lossy(&bytes)
+                        .replace("\u{1b}[200~", "")
+                        .replace("\u{1b}[201~", "")
+                        .chars()
+                        .take(600)
+                        .collect();
+                    self.pending_paste = Some(PendingPaste {
+                        session_id,
+                        bytes,
+                        lines,
+                        preview,
+                    });
+                } else {
+                    self.dispatch_input(session_id, &bytes);
+                }
+            }
             TermAction::Copy { session_id } => {
                 if let Some(session) = self.sessions.get(&session_id)
                     && let Some(text) = session.selection_text()
@@ -8809,6 +11295,23 @@ impl BlazarApp {
                     self.runtime.ctx.copy_text(text);
                 }
             }
+        }
+    }
+
+    /// Send bytes using the same broadcast rule as keyboard input.
+    fn dispatch_input(&mut self, session_id: u64, bytes: &[u8]) {
+        if self.broadcast {
+            let mut targets = Vec::new();
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                tab.layout.leaves(&mut targets);
+            }
+            for target in targets {
+                if let Some(session) = self.sessions.get(&target) {
+                    session.write_user_input(bytes);
+                }
+            }
+        } else if let Some(session) = self.sessions.get(&session_id) {
+            session.write_user_input(bytes);
         }
     }
 
@@ -8843,19 +11346,37 @@ impl BlazarApp {
             Cmd::CloseActiveTab => {
                 if let Some(tab) = self.tabs.get(self.active_tab) {
                     let id = tab.id;
-                    self.close_tab(id);
+                    self.request_close_target(CloseTarget::Tab(id));
                 }
             }
             Cmd::CloseActivePane => {
                 if let Some(session_id) = self.active_session_id() {
-                    self.close_session(session_id);
+                    self.request_close_target(CloseTarget::Pane(session_id));
                 }
             }
-            Cmd::ClosePane(session_id) => self.close_session(session_id),
-            Cmd::CloseTab(tab_id) => self.close_tab(tab_id),
+            Cmd::ClosePane(session_id) => self.request_close_target(CloseTarget::Pane(session_id)),
+            Cmd::CloseTab(tab_id) => self.request_close_target(CloseTarget::Tab(tab_id)),
             Cmd::SelectTab(tab_id) => {
                 self.show_dashboard = false;
                 self.select_tab(tab_id);
+            }
+            Cmd::MoveTab { tab_id, offset } => {
+                if let Some(from) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+                    let to = (from as i32 + offset).clamp(0, self.tabs.len() as i32 - 1) as usize;
+                    if to != from {
+                        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+                        let tab = self.tabs.remove(from);
+                        self.tabs.insert(to, tab);
+                        if let Some(active_id) = active_id {
+                            self.active_tab = self
+                                .tabs
+                                .iter()
+                                .position(|tab| tab.id == active_id)
+                                .unwrap_or(0);
+                        }
+                        self.refresh_tab_titles();
+                    }
+                }
             }
             Cmd::RenameTab(tab_id) => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
@@ -8930,7 +11451,7 @@ impl BlazarApp {
             Cmd::RunMacro(index) => self.run_macro(index),
             Cmd::RunScripts { hosts, scripts } => self.run_scripts_on_hosts(&hosts, &scripts),
             Cmd::Quit => {
-                self.runtime.ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.request_close_target(CloseTarget::Window);
             }
         }
     }
@@ -8955,6 +11476,218 @@ impl BlazarApp {
     }
 }
 
+static RUN_LOG_ID: AtomicU64 = AtomicU64::new(1);
+
+fn safe_run_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    if safe.is_empty() {
+        "run".to_owned()
+    } else {
+        safe
+    }
+}
+
+/// Run one script non-interactively on one host (SSH or local shell) with a
+/// timeout and capture exit code/output. Used by the group run summary so the
+/// user gets pass/fail per host instead of a wall of tabs.
+fn execute_group_script(
+    profile: &Profile,
+    cfg: &AppConfig,
+    data_dir: &std::path::Path,
+    script_name: &str,
+    command: &str,
+    timeout_secs: u64,
+) -> RunOutcome {
+    let started = Instant::now();
+    let (program, mut args) = match crate::session::command_spec(profile, cfg) {
+        Ok(value) => value,
+        Err(err) => {
+            return RunOutcome {
+                exit_code: None,
+                duration_ms: 0,
+                timed_out: false,
+                error: Some(err),
+                log: None,
+            };
+        }
+    };
+    let mut builder = std::process::Command::new(&program);
+    let mut askpass: Option<PathBuf> = None;
+    if profile.kind == ProfileKind::Ssh {
+        let Some(host) = args.pop() else {
+            return RunOutcome {
+                exit_code: None,
+                duration_ms: 0,
+                timed_out: false,
+                error: Some("не удалось определить хост ssh".into()),
+                log: None,
+            };
+        };
+        if profile.auth == AuthMode::Password {
+            if !crate::session::host_key_known(profile) {
+                return RunOutcome {
+                    exit_code: None,
+                    duration_ms: 0,
+                    timed_out: false,
+                    error: Some("новый SSH-хост: сначала подтвердите host key в терминале".into()),
+                    log: None,
+                };
+            }
+            match crate::session::ensure_askpass_helper(data_dir, 0, &profile.name) {
+                Ok(path) => askpass = Some(path),
+                Err(err) => {
+                    return RunOutcome {
+                        exit_code: None,
+                        duration_ms: 0,
+                        timed_out: false,
+                        error: Some(err),
+                        log: None,
+                    };
+                }
+            }
+        } else {
+            args.extend(["-o".to_owned(), "BatchMode=yes".to_owned()]);
+        }
+        args.extend([
+            "-o".to_owned(),
+            "ConnectTimeout=10".to_owned(),
+            "-o".to_owned(),
+            "NumberOfPasswordPrompts=1".to_owned(),
+        ]);
+        args.push(host);
+        args.push(command.to_owned());
+    } else {
+        args.push("-c".to_owned());
+        args.push(command.to_owned());
+    }
+    builder
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = &askpass {
+        builder.env("SSH_ASKPASS", path);
+        builder.env("SSH_ASKPASS_REQUIRE", "force");
+        if std::env::var_os("DISPLAY").is_none() {
+            builder.env("DISPLAY", ":0");
+        }
+    }
+    let mut child = match builder.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return RunOutcome {
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: false,
+                error: Some(format!("не удалось запустить {}: {err}", program)),
+                log: None,
+            };
+        }
+    };
+    let stdout_handle = child.stdout.take();
+    let stderr_handle = child.stderr.take();
+    let stdout_thread = stdout_handle.map(|mut stdout| {
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            text
+        })
+    });
+    let stderr_thread = stderr_handle.map(|mut stderr| {
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let mut wait_error: Option<String> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                wait_error = Some(format!("ошибка ожидания процесса: {err}"));
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let exit_code = if timed_out {
+        None
+    } else {
+        status.and_then(|status| status.code())
+    };
+    let log_dir = data_dir.join("runs");
+    let log_name = format!(
+        "{}-{}-{}-{}.log",
+        Local::now().format("%Y%m%d-%H%M%S"),
+        safe_run_name(&profile.name),
+        safe_run_name(script_name),
+        RUN_LOG_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let log_path = log_dir.join(log_name);
+    let log_text = format!(
+        "host: {}\nscript: {}\ncommand: {}\nstatus: {}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        profile.name,
+        script_name,
+        command,
+        if timed_out {
+            format!("таймаут ({} с)", timeout_secs)
+        } else {
+            format!("exit code: {:?}", exit_code)
+        },
+        stdout,
+        stderr
+    );
+    let log = if config::write_private_atomic(&log_path, &log_text).is_ok() {
+        Some(log_path)
+    } else {
+        None
+    };
+    let error = if timed_out {
+        Some(format!("превышен таймаут {} с", timeout_secs))
+    } else if let Some(err) = wait_error {
+        Some(err)
+    } else if exit_code.is_none() {
+        Some("процесс завершён сигналом".to_owned())
+    } else {
+        None
+    };
+    RunOutcome {
+        exit_code,
+        duration_ms,
+        timed_out,
+        error,
+        log,
+    }
+}
+
 fn probe_profile(profile: &Profile) -> ProbeState {
     if profile.kind == ProfileKind::Local {
         return ProbeState::Online { latency_ms: 0 };
@@ -8963,33 +11696,24 @@ fn probe_profile(profile: &Profile) -> ProbeState {
     if host.is_empty() {
         return ProbeState::Offline("не указан хост".into());
     }
-    let mut hostname = host.to_owned();
-    let mut port = profile.port.unwrap_or(22);
-    // Resolve aliases/options from ~/.ssh/config without depending on the shell.
-    if let Ok(output) = std::process::Command::new("ssh")
-        .args(["-G", host])
-        .output()
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if let Some(value) = line.strip_prefix("hostname ") {
-                let value = value.trim();
-                if !value.is_empty() {
-                    hostname = value.to_owned();
-                }
-            }
-            if let Some(value) = line.strip_prefix("port ")
-                && let Ok(parsed) = value.trim().parse::<u16>()
-            {
-                port = parsed;
-            }
-        }
+    let (hostname, mut port) = crate::session::ssh_config_host_port(host);
+    if let Some(explicit) = profile.port {
+        port = explicit;
     }
     let started = Instant::now();
     let addrs = match (hostname.as_str(), port).to_socket_addrs() {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
-        Err(err) => return ProbeState::Offline(format!("DNS: {err}")),
+        Err(err) => {
+            let detail: String = err.to_string();
+            let hint = if detail.to_lowercase().contains("timed out")
+                || detail.to_lowercase().contains("timeout")
+            {
+                "истекло время ожидания DNS"
+            } else {
+                "не удалось разрешить имя"
+            };
+            return ProbeState::Offline(format!("{hint}: {detail}"));
+        }
     };
     if addrs.is_empty() {
         return ProbeState::Offline("адрес не найден".into());
@@ -9040,6 +11764,7 @@ fn stat_card(
     color: egui::Color32,
     selected: bool,
 ) -> egui::Response {
+    let value_for_name = value.clone();
     let response = ui
         .scope(|ui| {
             let frame = egui::Frame::NONE
@@ -9052,7 +11777,7 @@ fn stat_card(
                 .stroke(egui::Stroke::new(
                     if selected { 2.0 } else { 1.0 },
                     if selected {
-                        palette.accent
+                        palette.border_control
                     } else {
                         palette.border
                     },
@@ -9061,12 +11786,7 @@ fn stat_card(
                 .show(ui, |ui| {
                     ui.set_min_height(62.0);
                     ui.label(RichText::new(label).small().color(palette.muted));
-                    ui.label(
-                        RichText::new(value)
-                            .size(design::scaled(24.0))
-                            .strong()
-                            .color(color),
-                    );
+                    ui.label(RichText::new(value).size(design::scaled(24.0)).color(color));
                     ui.label(RichText::new(hint).small().color(palette.muted));
                 });
             frame.response
@@ -9077,6 +11797,17 @@ fn stat_card(
         ui.make_persistent_id(("blazar-stat", label)),
         egui::Sense::click(),
     );
+    click.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            selected,
+            format!("{label}: {value_for_name}"),
+        )
+    });
+    if click.has_focus() {
+        design::focus_ring(ui, click.rect, palette);
+    }
     if click.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -9127,13 +11858,16 @@ fn pane_header(
                 EguiLayout::left_to_right(Align::Center),
                 |ui| {
                     let running = session.is_running();
-                    design::status_dot(
-                        ui,
-                        if running {
-                            palette.success
-                        } else {
-                            palette.muted
-                        },
+                    let status_color = if running {
+                        palette.success
+                    } else {
+                        palette.muted
+                    };
+                    design::status_dot(ui, status_color);
+                    ui.label(
+                        RichText::new(if running { "запущено" } else { "завершено" })
+                            .small()
+                            .color(status_color),
                     );
                     let title = ui.add(
                         egui::Label::new(RichText::new(session.title()).small().color(if active {
@@ -9250,6 +11984,41 @@ fn compose_script_commands(scripts: &[ScriptConfig]) -> String {
     combined
 }
 
+/// Parse a human-readable shortcut such as "Ctrl+Shift+T" from config.
+fn parse_shortcut(value: &str) -> Option<egui::KeyboardShortcut> {
+    let mut modifiers = Modifiers::NONE;
+    let mut key = None;
+    for part in value.split('+').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers |= Modifiers::CTRL,
+            "shift" => modifiers |= Modifiers::SHIFT,
+            "alt" | "option" => modifiers |= Modifiers::ALT,
+            "super" | "cmd" | "command" | "meta" => modifiers |= Modifiers::COMMAND,
+            other => {
+                let name = match other {
+                    "comma" => ",".to_owned(),
+                    "plus" => "+".to_owned(),
+                    "minus" => "-".to_owned(),
+                    "enter" | "return" => "Enter".to_owned(),
+                    "escape" | "esc" => "Escape".to_owned(),
+                    "tab" => "Tab".to_owned(),
+                    "space" => "Space".to_owned(),
+                    "left" => "ArrowLeft".to_owned(),
+                    "right" => "ArrowRight".to_owned(),
+                    "up" => "ArrowUp".to_owned(),
+                    "down" => "ArrowDown".to_owned(),
+                    _ => other.to_owned(),
+                };
+                key = Some(Key::from_name(&name)?);
+            }
+        }
+    }
+    Some(egui::KeyboardShortcut::new(modifiers, key?))
+}
+
 fn manager_field(
     ui: &mut egui::Ui,
     label: &str,
@@ -9261,11 +12030,21 @@ fn manager_field(
     ui.add_space(2.0);
 }
 
+/// Clamp a modal's requested minimum size to the current window so that
+/// footers and fields stay reachable on 960x600 and 1366x768 screens.
+fn clamped_min_size(ui: &egui::Ui, width: f32, height: f32) -> egui::Vec2 {
+    let screen = ui.ctx().content_rect().size();
+    egui::vec2(
+        width.min((screen.x - 48.0).max(320.0)),
+        height.min((screen.y - 48.0).max(220.0)),
+    )
+}
+
 impl eframe::App for BlazarApp {
     fn on_exit(&mut self) {
         self.save_workspace();
         for session in self.sessions.values() {
-            if session.is_screen() {
+            if session.is_screen() && !self.terminate_screen_on_exit {
                 // Keep screen-backed sessions alive for the next launch.
                 session.detach_blocking();
             } else {
@@ -9282,6 +12061,7 @@ impl eframe::App for BlazarApp {
         for entry in entries {
             self.archive_upsert(entry);
         }
+        crate::session::cleanup_askpass_helpers(&self.data_dir);
         self.runtime.events.push(
             "окно",
             Level::Info,
@@ -9299,6 +12079,32 @@ impl eframe::App for BlazarApp {
                 // dock stay visible and the window can be moved by its title bar.
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
+        }
+        // Intercept the window close button: ask before killing live sessions.
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.allow_close
+            && self.screenshot_path.is_none()
+        {
+            let live = self.live_sessions_for(CloseTarget::Window);
+            if !live.is_empty() && !self.skip_close_confirm {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.close_confirm = Some(CloseConfirm {
+                    target: CloseTarget::Window,
+                    sessions: live,
+                    dont_ask: false,
+                });
+            } else {
+                self.allow_close = true;
+                self.skip_close_confirm = true;
+            }
+        }
+        let window_focused = ctx.input(|input| input.focused);
+        let focused_now = self.focused_session;
+        for session in self.sessions.values() {
+            session.active.store(
+                window_focused && Some(session.id) == focused_now,
+                Ordering::SeqCst,
+            );
         }
         self.poll_updates();
         self.handle_shortcuts(&ctx);
@@ -9339,6 +12145,9 @@ impl eframe::App for BlazarApp {
         } else {
             let input_enabled = !self.any_modal_open();
             let local_idx = self.local_profile_index();
+            let output_highlighting = self.cfg.general.output_syntax_highlighting;
+            let command_highlighting = self.cfg.general.terminal_syntax_highlighting;
+            let terminal_search = &mut self.terminal_search;
             {
                 let sessions = &self.sessions;
                 let tabs = &self.tabs;
@@ -9474,12 +12283,22 @@ impl eframe::App for BlazarApp {
                             session,
                             theme,
                             pane_font_size,
-                            self.cfg.general.terminal_syntax_highlighting,
+                            command_highlighting,
+                            output_highlighting,
+                            terminal_search.as_mut(),
                             &mut focus_request,
                             &mut term_actions,
                             input_enabled,
                         ) {
                             focused_after = Some(session_id);
+                        }
+                        if focused_session == Some(session_id) {
+                            child.painter().rect_stroke(
+                                child.max_rect(),
+                                0.0,
+                                egui::Stroke::new(2.0, palette.accent),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     }
                 }
@@ -9572,6 +12391,15 @@ impl eframe::App for BlazarApp {
         self.settings_window(&ctx);
         self.tab_dialogs(&ctx);
         self.deploy_window(&ctx);
+        self.search_bar(&ctx);
+        self.config_issue_modal(&ctx);
+        self.config_conflict_modal(&ctx);
+        self.confirm_dialog_modal(&ctx);
+        self.close_confirm_modal(&ctx);
+        self.dirty_guard_modal(&ctx);
+        self.paste_confirm_modal(&ctx);
+        self.run_results_window(&ctx);
+        self.toast_bar(&ctx);
 
         let had_commands = !cmds.is_empty();
         for cmd in cmds {
@@ -9586,8 +12414,11 @@ impl eframe::App for BlazarApp {
 
         self.poll_completed_sessions();
         self.poll_probes();
+        self.poll_script_runs();
         if self.show_dashboard {
-            let interval = Duration::from_secs(self.cfg.general.dashboard_refresh_secs.max(2));
+            let jitter = Duration::from_millis((std::process::id() as u64 * 137) % 3000);
+            let interval =
+                Duration::from_secs(self.cfg.general.dashboard_refresh_secs.max(2)) + jitter;
             if self.dashboard_probe_at.elapsed() >= interval {
                 self.dashboard_probe_at = Instant::now();
                 self.probe_all_hosts();

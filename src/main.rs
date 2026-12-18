@@ -4,6 +4,7 @@ mod design;
 mod editor;
 mod events;
 mod evidence;
+mod import;
 mod keys;
 mod log;
 mod metrics;

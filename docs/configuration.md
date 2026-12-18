@@ -52,6 +52,9 @@ show_events = false
 restore_workspace = true
 persistent_sessions = false
 start_maximized = true
+show_sidebar = false
+show_host_info = false
+secrets_backend = "auto"
 terminal_syntax_highlighting = true
 output_syntax_highlighting = true
 paste_guard = true
@@ -84,6 +87,9 @@ dashboard_show_memory = true
 | `restore_workspace` | `true` | Восстанавливать вкладки и панели при следующем запуске. |
 | `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. Screen-клиент отключает alternate screen, поэтому вывод остаётся в scrollback Blazar. |
 | `start_maximized` | `true` | Открывать окно развёрнутым на весь экран (не полноэкранный режим; системная панель и док остаются видны). |
+| `show_sidebar` | `false` | Показывать сворачиваемую левую панель закладок и истории. |
+| `show_host_info` | `false` | Показывать сворачиваемую правую панель информации о хосте. |
+| `secrets_backend` | `"auto"` | Где хранить пароли: `auto` (OS keyring через `secret-tool`, fallback `secrets.toml`), `file` или `keyring`. |
 | `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды в терминале; работает локально, в SSH и внутри GNU `screen`. |
 | `output_syntax_highlighting` | `true` | Отдельная подсветка вывода и логов (время, уровни, теги, JSON, числа, `key=value`, IP/URL и др.); в полноэкранных приложениях не применяется. |
 | `paste_guard` | `true` | Подтверждать многострочную вставку и вставку при включённом синхронном вводе. |
@@ -104,10 +110,10 @@ dashboard_show_memory = true
 
 ```toml
 [theme]
-name = "dracula"   # dracula | one-dark | nord | ubuntu | solarized-light | github-light
+name = "dracula"   # dracula | one-dark | nord | ubuntu | solarized-light | github-light | graphite
 ```
 
-Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord, Ubuntu; светлые: Solarized Light, GitHub Light. Тема Ubuntu повторяет оформление терминала Ubuntu: фон `#300A24`, палитра Tango, оранжевый акцент Yaru, плоские кнопки заголовка, круглые кнопки управления окном и оранжевая линия у активной вкладки.
+Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord, Ubuntu, Graphite; светлые: Solarized Light, GitHub Light. Graphite — плотная графитовая тема с фиолетовым акцентом и зелёным статусом. Тема Ubuntu повторяет оформление терминала Ubuntu: фон `#300A24`, палитра Tango, оранжевый акцент Yaru, плоские кнопки заголовка, круглые кнопки управления окном и оранжевая линия у активной вкладки.
 
 ## Профили
 
@@ -155,7 +161,7 @@ post_disconnect = 'printf "exit=%s ms=%s\n" "$BLAZAR_EXIT_CODE" "$BLAZAR_DURATIO
 
 Пароль не хранится в `config.toml`: при `auth = "password"` он лежит в `secrets.toml` и подмешивается при загрузке. Пустое поле пароля означает, что `ssh` спросит его в терминале.
 
-Импортированные из `~/.ssh/config` алиасы доступны для запуска, но не отображаются как редактируемые профили и не входят в дашборд/группы.
+Импортированные из `~/.ssh/config` алиасы доступны для запуска, а в менеджере подключений их можно явно зарегистрировать как обычный профиль кнопкой «Зарегистрировать <алиас>». Без этого они не входят в дашборд/группы.
 
 ### env
 
@@ -199,13 +205,15 @@ Blazar запускает screen с terminfo без alternate screen, чтобы
 name = "Uptime"
 description = "Время работы хоста"
 command = "uptime"
+pinned = true
 ```
 
 | Поле | Описание |
 |---|---|
-| `name` | Название в дашборде и палитре. |
+| `name` | Название в дашборде, палитре и быстрых командах. |
 | `description` | Подсказка. |
-| `command` | Shell-команда, вводимая в выбранный терминал или в новую вкладку на хосте. |
+| `command` | Shell-команда, вводимая в выбранный терминал или на группу хостов. |
+| `pinned` | Показывать скрипт в нижней строке быстрых команд (по умолчанию `false`). |
 
 Скрипты запускаются из окна «Скрипты» в любую запущенную панель: откройте окно кнопкой «Скрипты» рядом с «События» или из меню, выберите терминал и отметьте нужные скрипты. Список скриптов по умолчанию свёрнут; раскрывайте отдельные строки для редактирования или используйте «Развернуть все».
 
@@ -280,6 +288,9 @@ show_events = false
 restore_workspace = true
 persistent_sessions = false
 start_maximized = true
+show_sidebar = false
+show_host_info = false
+secrets_backend = "auto"
 terminal_syntax_highlighting = true
 output_syntax_highlighting = true
 paste_guard = true

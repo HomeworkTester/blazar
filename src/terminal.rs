@@ -24,6 +24,11 @@ pub enum TermAction {
     Copy {
         session_id: u64,
     },
+    /// Raw mouse report (sent only to the pane that owns the pointer).
+    Mouse {
+        session_id: u64,
+        bytes: Vec<u8>,
+    },
     /// Paste that may need confirmation (multi-line or broadcast input).
     Paste {
         session_id: u64,
@@ -256,6 +261,7 @@ impl Theme {
             "ubuntu" => Self::ubuntu(),
             "solarized-light" => Self::solarized_light(),
             "github-light" => Self::github_light(),
+            "graphite" => Self::graphite(),
             _ => Self::dracula(),
         }
     }
@@ -393,6 +399,33 @@ impl Theme {
                 Color32::from_rgb(0x6C, 0x71, 0xC4),
                 Color32::from_rgb(0x93, 0xA1, 0xA1),
                 Color32::from_rgb(0xFD, 0xF6, 0xE3),
+            ],
+        }
+    }
+
+    pub fn graphite() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x0E, 0x0E, 0x14),
+            fg: Color32::from_rgb(0xF2, 0xF2, 0xF5),
+            cursor: Color32::from_rgb(0xA7, 0x9B, 0xFF),
+            syntax: syntax_for("graphite"),
+            ansi: [
+                Color32::from_rgb(0x1A, 0x1A, 0x24),
+                Color32::from_rgb(0xE0, 0x70, 0x5C),
+                Color32::from_rgb(0x62, 0xC5, 0x84),
+                Color32::from_rgb(0xE0, 0xB7, 0x5C),
+                Color32::from_rgb(0x87, 0x77, 0xE0),
+                Color32::from_rgb(0xB4, 0x8E, 0xAD),
+                Color32::from_rgb(0x5E, 0xB8, 0xC8),
+                Color32::from_rgb(0xD8, 0xD8, 0xE4),
+                Color32::from_rgb(0x6C, 0x6C, 0x80),
+                Color32::from_rgb(0xF0, 0x8A, 0x78),
+                Color32::from_rgb(0x7F, 0xD8, 0x9E),
+                Color32::from_rgb(0xE8, 0xC7, 0x7A),
+                Color32::from_rgb(0xA7, 0x9B, 0xFF),
+                Color32::from_rgb(0xC8, 0xA6, 0xC0),
+                Color32::from_rgb(0x7F, 0xD4, 0xE0),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
             ],
         }
     }
@@ -1092,6 +1125,21 @@ fn input_highlight_cells<L: alacritty_terminal::event::EventListener>(
     result
 }
 
+fn mouse_report(mode: TermMode, button: u8, col: usize, row: usize, pressed: bool) -> Vec<u8> {
+    let col = col.saturating_add(1).min(223);
+    let row = row.saturating_add(1).min(223);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let final_byte = if pressed { 'M' } else { 'm' };
+        format!("\x1b[<{button};{col};{row}{final_byte}").into_bytes()
+    } else {
+        let mut bytes = vec![0x1b, b'[', b'M'];
+        bytes.push(32u8.saturating_add(button));
+        bytes.push(32u8.saturating_add(col as u8));
+        bytes.push(32u8.saturating_add(row as u8));
+        bytes
+    }
+}
+
 /// Render a terminal and push input actions. Returns true if the widget has focus.
 #[allow(clippy::too_many_arguments)]
 pub fn show_terminal(
@@ -1382,8 +1430,11 @@ pub fn show_terminal(
         }
     }
 
+    let mouse_reporting =
+        mode.intersects(TermMode::MOUSE_MODE) && !ui.input(|input| input.modifiers.shift);
     // Mouse selection. Selection ranges are stored in grid coordinates.
-    if let Some(pos) = response.interact_pointer_pos()
+    if !mouse_reporting
+        && let Some(pos) = response.interact_pointer_pos()
         && (response.drag_started() || response.dragged())
     {
         let local = pos - rect.min;
@@ -1415,13 +1466,86 @@ pub fn show_terminal(
         term.selection = None;
     }
 
-    // Mouse wheel scrolls through the scrollback.
+    // Mouse wheel scrolls through the scrollback, unless the application
+    // requested mouse reporting (then the wheel is sent to it).
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
-            let lines = (scroll / cell_height).round() as i32;
-            if lines != 0 {
-                session.scroll(lines);
+            if mouse_reporting {
+                let pos = response.hover_pos().unwrap_or_else(|| rect.center());
+                let local = pos - rect.min;
+                let col = (local.x / cell_width)
+                    .floor()
+                    .clamp(0.0, columns.saturating_sub(1) as f32)
+                    as usize;
+                let row = (local.y / cell_height)
+                    .floor()
+                    .clamp(0.0, rows.saturating_sub(1) as f32) as usize;
+                let button = if scroll > 0.0 { 64 } else { 65 };
+                actions.push(TermAction::Mouse {
+                    session_id: session.id,
+                    bytes: mouse_report(mode, button, col, row, true),
+                });
+            } else {
+                let lines = (scroll / cell_height).round() as i32;
+                if lines != 0 {
+                    session.scroll(lines);
+                }
+            }
+        }
+    }
+
+    if mouse_reporting && accept_input && response.hovered()
+        || mouse_reporting && response.has_focus()
+    {
+        let raw_pos = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos());
+        if let Some(pos) = raw_pos {
+            let local = pos - rect.min;
+            let col = (local.x / cell_width)
+                .floor()
+                .clamp(0.0, columns.saturating_sub(1) as f32) as usize;
+            let row = (local.y / cell_height)
+                .floor()
+                .clamp(0.0, rows.saturating_sub(1) as f32) as usize;
+            if response.clicked() {
+                actions.push(TermAction::Mouse {
+                    session_id: session.id,
+                    bytes: mouse_report(mode, 0, col, row, true),
+                });
+                actions.push(TermAction::Mouse {
+                    session_id: session.id,
+                    bytes: mouse_report(mode, 0, col, row, false),
+                });
+            }
+            if response.secondary_clicked() {
+                actions.push(TermAction::Mouse {
+                    session_id: session.id,
+                    bytes: mouse_report(mode, 2, col, row, true),
+                });
+                actions.push(TermAction::Mouse {
+                    session_id: session.id,
+                    bytes: mouse_report(mode, 2, col, row, false),
+                });
+            }
+            if mode.contains(TermMode::MOUSE_DRAG) {
+                if response.drag_started() {
+                    actions.push(TermAction::Mouse {
+                        session_id: session.id,
+                        bytes: mouse_report(mode, 0, col, row, true),
+                    });
+                } else if response.dragged() {
+                    actions.push(TermAction::Mouse {
+                        session_id: session.id,
+                        bytes: mouse_report(mode, 32, col, row, true),
+                    });
+                } else if response.drag_stopped() {
+                    actions.push(TermAction::Mouse {
+                        session_id: session.id,
+                        bytes: mouse_report(mode, 0, col, row, false),
+                    });
+                }
             }
         }
     }
@@ -1503,29 +1627,31 @@ pub fn show_terminal(
         }
     }
 
-    response.context_menu(|ui| {
-        let selection = session.selection_text();
-        if let Some(text) = &selection
-            && ui.button("Копировать выделение").clicked()
-        {
-            ui.ctx().copy_text(text.clone());
-            ui.close();
-        }
-        if ui.button("Копировать экран").clicked() {
-            ui.ctx().copy_text(session.screen_text());
-            ui.close();
-        }
-        if ui.button("Вставить").clicked() {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Прокрутить вниз").clicked() {
-            session.scroll_to_bottom();
-            ui.close();
-        }
-    });
+    if !mouse_reporting {
+        response.context_menu(|ui| {
+            let selection = session.selection_text();
+            if let Some(text) = &selection
+                && ui.button("Копировать выделение").clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                ui.close();
+            }
+            if ui.button("Копировать экран").clicked() {
+                ui.ctx().copy_text(session.screen_text());
+                ui.close();
+            }
+            if ui.button("Вставить").clicked() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Прокрутить вниз").clicked() {
+                session.scroll_to_bottom();
+                ui.close();
+            }
+        });
+    }
     focused
 }
 

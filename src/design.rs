@@ -51,6 +51,7 @@ pub const THEMES: &[(&str, &str, bool)] = &[
     ("ubuntu", "Ubuntu", false),
     ("solarized-light", "Solarized Light", true),
     ("github-light", "GitHub Light", true),
+    ("graphite", "Graphite", false),
 ];
 
 pub fn normalize_theme_name(name: &str) -> &'static str {
@@ -61,6 +62,7 @@ pub fn normalize_theme_name(name: &str) -> &'static str {
         "ubuntu" | "ubuntu-terminal" | "ubuntu terminal" | "ubuntu-dark" | "yaru" => "ubuntu",
         "solarized-light" | "solarized" | "solarized light" => "solarized-light",
         "light" | "github-light" | "github light" | "github" => "github-light",
+        "graphite" | "graphite-dark" => "graphite",
         _ => "dracula",
     }
 }
@@ -91,6 +93,7 @@ impl Palette {
             "ubuntu" => Self::ubuntu(),
             "solarized-light" => Self::solarized_light(),
             "github-light" => Self::github_light(),
+            "graphite" => Self::graphite(),
             _ => Self::dracula(),
         }
     }
@@ -228,6 +231,35 @@ impl Palette {
             danger: rgb(0xB8, 0x2A, 0x27),
             danger_text: rgb(0xB8, 0x2A, 0x27),
             scrim: Color32::from_rgba_unmultiplied(0x0B, 0x0E, 0x14, 89),
+        }
+    }
+
+    /// Dense graphite theme inspired by MC22: dark surfaces, violet accent
+    /// and green success signal. Text pairs are tuned for WCAG AA.
+    pub fn graphite() -> Self {
+        Self {
+            light: false,
+            style: ThemeStyle::Standard,
+            window_bg: rgb(0x0B, 0x0B, 0x10),
+            panel: rgb(0x14, 0x14, 0x1C),
+            field: rgb(0x1A, 0x1A, 0x24),
+            menu: rgb(0x10, 0x10, 0x17),
+            hover: rgb(0x24, 0x24, 0x32),
+            selected: rgb(0x2A, 0x23, 0x40),
+            border: rgb(0x27, 0x27, 0x33),
+            border_control: rgb(0x6C, 0x6C, 0x88),
+            accent: rgb(0xA7, 0x9B, 0xFF),
+            accent_text: rgb(0xA7, 0x9B, 0xFF),
+            text: rgb(0xF2, 0xF2, 0xF5),
+            muted: rgb(0xA8, 0xA8, 0xBE),
+            muted_selected: rgb(0xF2, 0xF2, 0xF5),
+            success: rgb(0x62, 0xC5, 0x84),
+            success_text: rgb(0x62, 0xC5, 0x84),
+            warn: rgb(0xE0, 0xB7, 0x5C),
+            warn_text: rgb(0xE0, 0xB7, 0x5C),
+            danger: rgb(0xF0, 0x8A, 0x78),
+            danger_text: rgb(0xF0, 0x8A, 0x78),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         }
     }
 
@@ -611,6 +643,8 @@ pub enum Icon {
     Maximize,
     Restore,
     Folder,
+    Sidebar,
+    Info,
 }
 
 /// Clickable/draggable Blazar brand used as a dashboard button and as the
@@ -1011,6 +1045,28 @@ fn draw_icon(
         Icon::Maximize => {
             let outer = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
             painter.rect_stroke(outer, 2.0, stroke, egui::StrokeKind::Inside);
+        }
+        Icon::Sidebar => {
+            let outer = egui::Rect::from_center_size(center, egui::vec2(15.0, 12.0));
+            painter.rect_stroke(outer, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(outer.min.x + 5.0, outer.min.y),
+                    egui::pos2(outer.min.x + 5.0, outer.max.y),
+                ],
+                stroke,
+            );
+        }
+        Icon::Info => {
+            painter.circle_stroke(center, 6.0, stroke);
+            painter.circle_filled(egui::pos2(center.x, center.y - 2.5), 1.1, color);
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - 0.5),
+                    egui::pos2(center.x, center.y + 3.5),
+                ],
+                stroke,
+            );
         }
         Icon::Folder => {
             let body = egui::Rect::from_center_size(

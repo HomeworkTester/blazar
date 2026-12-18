@@ -10,13 +10,24 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const REMOTE_SCRIPT: &str = "head -1 /proc/stat; sleep 0.3; head -1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null";
+const REMOTE_SCRIPT: &str = "head -1 /proc/stat; sleep 0.3; head -1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null; echo __BLAZAR_DISK__; df -P / 2>/dev/null | tail -1; echo __BLAZAR_PROC__; ps -eo pid=,user=,pcpu=,pmem=,comm= --sort=-pcpu 2>/dev/null | head -8";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub user: String,
+    pub cpu: f32,
+    pub mem: f32,
+    pub command: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostMetrics {
     pub cpu_percent: Option<f32>,
     pub mem_total_kb: Option<u64>,
     pub mem_available_kb: Option<u64>,
+    pub disk_percent: Option<f32>,
+    pub processes: Vec<ProcessInfo>,
 }
 
 impl HostMetrics {
@@ -89,10 +100,46 @@ fn parse_metrics(stdout: &str) -> Result<HostMetrics, String> {
     if mem_total_kb.is_none() && mem_available_kb.is_none() {
         return Err("нет данных о памяти в /proc/meminfo".to_owned());
     }
+    let (base, extra) = stdout.split_once("__BLAZAR_DISK__").unwrap_or((stdout, ""));
+    let (disk_part, proc_part) = extra.split_once("__BLAZAR_PROC__").unwrap_or((extra, ""));
+    let _ = base;
+    let disk_percent = disk_part
+        .lines()
+        .flat_map(str::split_whitespace)
+        .find_map(|token| token.strip_suffix('%')?.parse::<f32>().ok());
+    let mut processes = Vec::new();
+    for line in proc_part.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(user) = fields.next() else {
+            continue;
+        };
+        let Some(cpu) = fields.next().and_then(|value| value.parse::<f32>().ok()) else {
+            continue;
+        };
+        let Some(mem) = fields.next().and_then(|value| value.parse::<f32>().ok()) else {
+            continue;
+        };
+        let command = fields.collect::<Vec<_>>().join(" ");
+        if command.is_empty() {
+            continue;
+        }
+        processes.push(ProcessInfo {
+            pid,
+            user: user.to_owned(),
+            cpu,
+            mem,
+            command,
+        });
+    }
     Ok(HostMetrics {
         cpu_percent,
         mem_total_kb,
         mem_available_kb,
+        disk_percent,
+        processes,
     })
 }
 
@@ -202,6 +249,28 @@ MemAvailable:    8192000 kB
         assert_eq!(metrics.mem_total_kb, Some(16_384_000));
         assert_eq!(metrics.mem_available_kb, Some(8_192_000));
         assert_eq!(metrics.ram_percent().unwrap().round(), 50.0);
+        assert!(metrics.disk_percent.is_none());
+        assert!(metrics.processes.is_empty());
+    }
+
+    #[test]
+    fn parses_disk_and_processes() {
+        let stdout = "\
+cpu  100 0 50 800 50 0 0 0 0 0
+cpu  110 0 60 900 50 0 0 0 0 0
+MemTotal:       16384000 kB
+MemAvailable:    8192000 kB
+__BLAZAR_DISK__
+/dev/sda1 100000 50000 50000 50% /
+__BLAZAR_PROC__
+ 1234 root 12.5 3.2 nginx
+ 4321 qa 1.0 0.5 bash
+";
+        let metrics = parse_metrics(stdout).unwrap();
+        assert_eq!(metrics.disk_percent, Some(50.0));
+        assert_eq!(metrics.processes.len(), 2);
+        assert_eq!(metrics.processes[0].pid, 1234);
+        assert_eq!(metrics.processes[0].command, "nginx");
     }
 
     #[test]

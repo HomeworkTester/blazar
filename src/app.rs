@@ -3037,17 +3037,16 @@ impl BlazarApp {
                     ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                         let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
                         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-                        let close = design::icon_button(
+                        let close = design::window_button(
                             ui,
                             &palette,
                             design::Icon::Close,
-                            false,
                             "Закрыть окно",
                         );
                         if close.clicked() {
                             cmds.push(Cmd::Quit);
                         }
-                        let maximize = design::icon_button(
+                        let maximize = design::window_button(
                             ui,
                             &palette,
                             if fullscreen || maximized {
@@ -3055,7 +3054,6 @@ impl BlazarApp {
                             } else {
                                 design::Icon::Maximize
                             },
-                            false,
                             if fullscreen {
                                 "Выйти из полноэкранного режима"
                             } else if maximized {
@@ -3073,11 +3071,10 @@ impl BlazarApp {
                                     .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                             }
                         }
-                        let minimize = design::icon_button(
+                        let minimize = design::window_button(
                             ui,
                             &palette,
                             design::Icon::Minimize,
-                            false,
                             "Свернуть окно",
                         );
                         if minimize.clicked() {
@@ -5116,7 +5113,7 @@ impl BlazarApp {
                             );
                             ui.checkbox(
                                 &mut general.terminal_syntax_highlighting,
-                                "Подсветка shell-команд в терминале (работает и в SSH)",
+                                "Подсветка shell-команд и логов в терминале (работает и в SSH)",
                             );
                             ui.add_space(10.0);
                             ui.separator();
@@ -8798,11 +8795,11 @@ impl BlazarApp {
                     }
                     for target in targets {
                         if let Some(session) = self.sessions.get(&target) {
-                            session.write(&bytes);
+                            session.write_user_input(&bytes);
                         }
                     }
                 } else if let Some(session) = self.sessions.get(&session_id) {
-                    session.write(&bytes);
+                    session.write_user_input(&bytes);
                 }
             }
             TermAction::Copy { session_id } => {

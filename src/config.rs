@@ -53,7 +53,7 @@ dashboard_show_ram = true
 dashboard_show_memory = true
 
 [theme]
-# dracula | one-dark | nord | solarized-light | github-light
+# dracula | one-dark | nord | ubuntu | solarized-light | github-light
 name = "dracula"
 
 # --- Подключения ---------------------------------------------------------

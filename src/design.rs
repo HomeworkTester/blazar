@@ -6,9 +6,18 @@ use egui::{
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeStyle {
+    Standard,
+    /// Ubuntu/Yaru window chrome: flat headerbar buttons, round window
+    /// controls and orange tab underlines.
+    Ubuntu,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub light: bool,
+    pub style: ThemeStyle,
     pub window_bg: Color32,
     pub panel: Color32,
     pub field: Color32,
@@ -29,6 +38,7 @@ pub const THEMES: &[(&str, &str, bool)] = &[
     ("dracula", "Dracula", false),
     ("one-dark", "One Dark", false),
     ("nord", "Nord", false),
+    ("ubuntu", "Ubuntu", false),
     ("solarized-light", "Solarized Light", true),
     ("github-light", "GitHub Light", true),
 ];
@@ -38,6 +48,7 @@ pub fn normalize_theme_name(name: &str) -> &'static str {
         "dark" | "darkula" | "dracula" | "default" | "" => "dracula",
         "one-dark" | "onedark" | "one dark" => "one-dark",
         "nord" => "nord",
+        "ubuntu" | "ubuntu-terminal" | "ubuntu terminal" | "ubuntu-dark" | "yaru" => "ubuntu",
         "solarized-light" | "solarized" | "solarized light" => "solarized-light",
         "light" | "github-light" | "github light" | "github" => "github-light",
         _ => "dracula",
@@ -67,6 +78,7 @@ impl Palette {
         match normalize_theme_name(name) {
             "one-dark" => Self::one_dark(),
             "nord" => Self::nord(),
+            "ubuntu" => Self::ubuntu(),
             "solarized-light" => Self::solarized_light(),
             "github-light" => Self::github_light(),
             _ => Self::dracula(),
@@ -76,6 +88,7 @@ impl Palette {
     pub fn dracula() -> Self {
         Self {
             light: false,
+            style: ThemeStyle::Standard,
             window_bg: rgb(0x1E, 0x1F, 0x29),
             panel: rgb(0x21, 0x22, 0x2C),
             field: rgb(0x28, 0x2A, 0x36),
@@ -96,6 +109,7 @@ impl Palette {
     pub fn one_dark() -> Self {
         Self {
             light: false,
+            style: ThemeStyle::Standard,
             window_bg: rgb(0x1E, 0x22, 0x27),
             panel: rgb(0x21, 0x25, 0x2B),
             field: rgb(0x28, 0x2C, 0x34),
@@ -116,6 +130,7 @@ impl Palette {
     pub fn nord() -> Self {
         Self {
             light: false,
+            style: ThemeStyle::Standard,
             window_bg: rgb(0x24, 0x29, 0x33),
             panel: rgb(0x2E, 0x34, 0x40),
             field: rgb(0x3B, 0x42, 0x52),
@@ -133,9 +148,32 @@ impl Palette {
         }
     }
 
+    /// Ubuntu 22.04+ Yaru dark chrome with the aubergine terminal background.
+    pub fn ubuntu() -> Self {
+        Self {
+            light: false,
+            style: ThemeStyle::Ubuntu,
+            window_bg: rgb(0x18, 0x18, 0x18),
+            panel: rgb(0x2B, 0x2B, 0x2B),
+            field: rgb(0x3D, 0x3D, 0x3D),
+            menu: rgb(0x1D, 0x1D, 0x1D),
+            hover: rgb(0x4A, 0x4A, 0x4A),
+            selected: rgb(0x5E, 0x27, 0x50),
+            border: rgb(0x4A, 0x4A, 0x4A),
+            accent: rgb(0xE9, 0x54, 0x20),
+            text: rgb(0xF7, 0xF7, 0xF7),
+            muted: rgb(0xAE, 0xA7, 0x9F),
+            success: rgb(0x8A, 0xE2, 0x34),
+            warn: rgb(0xF9, 0x9B, 0x11),
+            danger: rgb(0xEF, 0x29, 0x29),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        }
+    }
+
     pub fn solarized_light() -> Self {
         Self {
             light: true,
+            style: ThemeStyle::Standard,
             window_bg: rgb(0xEE, 0xE8, 0xD5),
             panel: rgb(0xFD, 0xF6, 0xE3),
             field: rgb(0xFF, 0xFB, 0xF0),
@@ -160,6 +198,7 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             light: true,
+            style: ThemeStyle::Standard,
             window_bg: rgb(0xF4, 0xF6, 0xF9),
             panel: rgb(0xFB, 0xFC, 0xFD),
             field: rgb(0xFF, 0xFF, 0xFF),
@@ -212,6 +251,7 @@ pub fn apply(ctx: &Context, theme_name: &str, ui_font_size: f32) {
     set_ui_scale(ui_font_size);
     let palette = Palette::for_theme(theme_name);
     let light = palette.light;
+    let ubuntu = palette.style == ThemeStyle::Ubuntu;
     let mut visuals = if light {
         Visuals::light()
     } else {
@@ -224,8 +264,8 @@ pub fn apply(ctx: &Context, theme_name: &str, ui_font_size: f32) {
     visuals.faint_bg_color = palette.field;
     visuals.text_edit_bg_color = Some(palette.field);
     visuals.window_stroke = Stroke::new(1.0, palette.border);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(if ubuntu { 8 } else { 10 });
+    visuals.menu_corner_radius = CornerRadius::same(if ubuntu { 6 } else { 8 });
     visuals.hyperlink_color = palette.accent;
     visuals.warn_fg_color = palette.warn;
     visuals.error_fg_color = palette.danger;
@@ -262,7 +302,11 @@ pub fn apply(ctx: &Context, theme_name: &str, ui_font_size: f32) {
         &mut visuals.widgets.hovered,
         palette.hover,
         palette.text,
-        palette.accent,
+        if ubuntu {
+            palette.border
+        } else {
+            palette.accent
+        },
     );
     set_widget(
         &mut visuals.widgets.active,
@@ -350,13 +394,17 @@ pub fn brand_button(ui: &mut egui::Ui, palette: &Palette) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(78.0, 32.0), egui::Sense::click_and_drag());
     if response.hovered() || response.dragged() {
-        ui.painter().rect_filled(rect, 8.0, palette.hover);
-        ui.painter().rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, palette.accent),
-            egui::StrokeKind::Inside,
-        );
+        let ubuntu = palette.style == ThemeStyle::Ubuntu;
+        ui.painter()
+            .rect_filled(rect, if ubuntu { 6.0 } else { 8.0 }, palette.hover);
+        if !ubuntu {
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                Stroke::new(1.0, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     let logo = egui::Rect::from_center_size(
         egui::pos2(rect.min.x + 16.0, rect.center().y),
@@ -759,8 +807,9 @@ fn draw_icon(
     }
 }
 
-/// A macOS-style tab pill: the title and the close glyph live inside one pill.
-/// Returns `(selected, close_clicked)`.
+/// A tab: macOS-style pill by default, a flat Ubuntu/Yaru tab with an orange
+/// underline for the active tab in the Ubuntu theme. Returns
+/// `(selected, close_clicked)`.
 pub fn tab_pill(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -790,23 +839,40 @@ pub fn tab_pill(
         egui::Sense::click(),
     );
     let hovered = response.hovered() || close.hovered();
+    let ubuntu = palette.style == ThemeStyle::Ubuntu;
+    let radius = if ubuntu { 6.0 } else { 8.0 };
     let fill = if active {
-        palette.selected
+        if ubuntu {
+            palette.field
+        } else {
+            palette.selected
+        }
     } else if hovered {
         palette.hover
     } else {
         Color32::TRANSPARENT
     };
     if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 8.0, fill);
+        ui.painter().rect_filled(rect, radius, fill);
     }
     if active {
-        ui.painter().rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, palette.border),
-            egui::StrokeKind::Inside,
-        );
+        if ubuntu {
+            let y = rect.max.y - 2.0;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rect.min.x + 8.0, y),
+                    egui::pos2(rect.max.x - 8.0, y),
+                ],
+                Stroke::new(3.0, palette.accent),
+            );
+        } else {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, palette.border),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     let text_pos = egui::pos2(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5);
     let clipped = ui.painter().with_clip_rect(egui::Rect::from_min_max(
@@ -815,11 +881,16 @@ pub fn tab_pill(
     ));
     clipped.galley(text_pos, galley, text_color);
     if close.hovered() {
+        let background = if ubuntu {
+            Palette::tint(palette.text, 28)
+        } else {
+            Palette::tint(palette.danger, 48)
+        };
         ui.painter()
-            .circle_filled(close_rect.center(), 10.0, Palette::tint(palette.danger, 48));
+            .circle_filled(close_rect.center(), 10.0, background);
     }
     let icon_color = if close.hovered() {
-        palette.danger
+        if ubuntu { palette.text } else { palette.danger }
     } else if active || hovered {
         palette.muted
     } else {
@@ -887,6 +958,36 @@ pub fn icon_button(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
     let hovered = response.hovered();
+    if palette.style == ThemeStyle::Ubuntu {
+        let pressed = response.is_pointer_button_down_on();
+        let background = if active {
+            if icon == Icon::Broadcast {
+                palette.accent
+            } else {
+                palette.selected
+            }
+        } else if pressed {
+            Palette::tint(palette.text, 34)
+        } else if hovered {
+            Palette::tint(palette.text, 22)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if background != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 6.0, background);
+        }
+        let color = if active && icon == Icon::Broadcast {
+            palette.on_accent()
+        } else if active {
+            palette.accent
+        } else if hovered {
+            palette.text
+        } else {
+            palette.muted
+        };
+        draw_icon(ui.painter(), rect, icon, color, palette);
+        return response.on_hover_text(tooltip);
+    }
     let background = if active {
         if icon == Icon::Broadcast {
             palette.accent
@@ -923,4 +1024,77 @@ pub fn icon_button(
     };
     draw_icon(ui.painter(), rect, icon, color, palette);
     response.on_hover_text(tooltip)
+}
+
+/// Window-control button in the title bar. The Ubuntu theme draws round Yaru
+/// controls (gray minimize/maximize, orange close); other themes keep the
+/// regular square icon button.
+pub fn window_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    tooltip: &str,
+) -> egui::Response {
+    if palette.style != ThemeStyle::Ubuntu {
+        return icon_button(ui, palette, icon, false, tooltip);
+    }
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let close = icon == Icon::Close;
+    let background = if close {
+        if pressed {
+            rgb(0xC8, 0x45, 0x17)
+        } else if hovered {
+            rgb(0xF0, 0x6A, 0x3A)
+        } else {
+            palette.accent
+        }
+    } else if pressed {
+        rgb(0x2E, 0x2E, 0x2E)
+    } else if hovered {
+        palette.hover
+    } else {
+        palette.field
+    };
+    ui.painter().circle_filled(rect.center(), 12.0, background);
+    draw_icon(ui.painter(), rect, icon, palette.text, palette);
+    response.on_hover_text(tooltip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ubuntu_theme_is_registered_and_aliased() {
+        for alias in [
+            "ubuntu",
+            "Ubuntu",
+            "ubuntu-terminal",
+            "ubuntu terminal",
+            "ubuntu-dark",
+            "yaru",
+        ] {
+            assert_eq!(normalize_theme_name(alias), "ubuntu");
+        }
+        assert_eq!(theme_label("ubuntu"), "Ubuntu");
+        assert!(
+            THEMES
+                .iter()
+                .any(|(id, label, light)| { *id == "ubuntu" && *label == "Ubuntu" && !*light })
+        );
+        assert_eq!(next_theme("nord"), "ubuntu");
+        assert_eq!(next_theme("ubuntu"), "solarized-light");
+    }
+
+    #[test]
+    fn ubuntu_palette_uses_yaru_colors_and_ubuntu_style() {
+        let palette = Palette::for_theme("ubuntu");
+        assert!(!palette.light);
+        assert_eq!(palette.style, ThemeStyle::Ubuntu);
+        assert_eq!(palette.accent, Color32::from_rgb(0xE9, 0x54, 0x20));
+        assert_eq!(palette.panel, Color32::from_rgb(0x2B, 0x2B, 0x2B));
+        assert_eq!(Palette::for_theme("dracula").style, ThemeStyle::Standard);
+    }
 }

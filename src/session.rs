@@ -348,6 +348,64 @@ pub(crate) fn command_spec(
     }
 }
 
+/// TERM name for the GNU screen client. Its terminfo entry is based on
+/// xterm-256color but has smcup/rmcup removed, so screen does not switch the
+/// outer terminal to the alternate screen. That keeps screen's output in
+/// Blazar's normal scrollback, and the mouse wheel can scroll it.
+const SCREEN_TERM: &str = "xterm-256color-blazar";
+
+fn screen_terminfo_dir(data_dir: &Path) -> Option<PathBuf> {
+    let dir = data_dir.join("terminfo");
+    let entry = dir.join("x").join(SCREEN_TERM);
+    if entry.is_file() {
+        return Some(dir);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let source = data_dir.join(format!("{SCREEN_TERM}.ti"));
+    if let Err(err) = std::fs::write(&source, include_str!("../assets/xterm-256color-blazar.ti")) {
+        log::warn!(
+            "cannot write screen terminfo source {}: {err}",
+            source.display()
+        );
+        return None;
+    }
+    match std::process::Command::new("tic")
+        .args(["-x", "-o"])
+        .arg(&dir)
+        .arg(&source)
+        .output()
+    {
+        Ok(output) if output.status.success() && entry.is_file() => Some(dir),
+        Ok(output) => {
+            log::warn!(
+                "cannot compile screen terminfo with tic: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!("cannot run tic for screen terminfo: {err}");
+            None
+        }
+    }
+}
+
+fn screen_terminfo_dirs(terminfo_dir: &Path) -> Option<std::ffi::OsString> {
+    let mut dirs = vec![terminfo_dir.to_path_buf()];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".terminfo"));
+    }
+    for dir in [
+        "/etc/terminfo",
+        "/lib/terminfo",
+        "/usr/share/terminfo",
+        "/usr/lib/terminfo",
+    ] {
+        dirs.push(PathBuf::from(dir));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn build_command(
     profile: &Profile,
     cfg: &AppConfig,
@@ -869,6 +927,9 @@ impl Session {
         } else {
             None
         };
+        let screen_terminfo = screen_name
+            .as_ref()
+            .and_then(|_| screen_terminfo_dir(data_dir));
         let screen_exists = screen_name.as_deref().is_some_and(|name| {
             screen_dir
                 .as_ref()
@@ -896,7 +957,14 @@ impl Session {
         if let Some(dir) = &screen_dir {
             cmd.env("SCREENDIR", dir);
         }
-        cmd.env("TERM", "xterm-256color");
+        if let Some(terminfo) = &screen_terminfo {
+            cmd.env("TERM", SCREEN_TERM);
+            if let Some(dirs) = screen_terminfo_dirs(terminfo) {
+                cmd.env("TERMINFO_DIRS", dirs);
+            }
+        } else {
+            cmd.env("TERM", "xterm-256color");
+        }
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Blazar");
         for (key, value) in &profile.env {
@@ -1198,6 +1266,13 @@ impl Session {
         }
     }
 
+    /// Keyboard or paste input returns the view to the live bottom before it
+    /// is forwarded, matching the behaviour of a normal terminal.
+    pub fn write_user_input(&self, bytes: &[u8]) {
+        self.scroll_to_bottom();
+        self.write(bytes);
+    }
+
     fn visible_cursor_line(&self) -> Option<String> {
         visible_cursor_line_from_term(&self.term)
     }
@@ -1455,6 +1530,79 @@ mod tests {
             ctx: ctx.clone(),
             events: EventLog::new(ctx),
         }
+    }
+
+    #[test]
+    fn screen_terminfo_has_no_alternate_screen() {
+        let source = include_str!("../assets/xterm-256color-blazar.ti");
+        assert!(
+            source
+                .lines()
+                .any(|line| line.trim_start().starts_with("xterm-256color-blazar|"))
+        );
+        assert!(!source.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("smcup=") || line.starts_with("rmcup=")
+        }));
+    }
+
+    #[test]
+    fn screen_terminfo_is_compiled_when_tic_is_available() {
+        if std::process::Command::new("tic")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = unique_dir("screen-terminfo");
+        let terminfo = screen_terminfo_dir(&dir).expect("tic should compile screen terminfo");
+        assert!(terminfo.join("x").join(SCREEN_TERM).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_input_returns_terminal_to_bottom() {
+        let dir = unique_dir("user-input-scroll");
+        let profile = Profile {
+            name: "scroll-test".into(),
+            kind: ProfileKind::Local,
+            shell: Some("/bin/sh".into()),
+            record: Some(false),
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+        let rt = runtime();
+        let session = Session::spawn(1, &profile, &cfg, &rt, &dir, Arc::new(Vec::new()))
+            .expect("shell must start");
+        wait_for(
+            || {
+                session
+                    .visible_cursor_line()
+                    .is_some_and(|line| is_shell_prompt(&line))
+            },
+            Duration::from_secs(3),
+        );
+        session.shutdown_blocking();
+        session.resize(80, 10);
+        {
+            let mut term = session.term.lock().unwrap();
+            let mut parser: Processor = Processor::new();
+            let text = "history line\r\n".repeat(50);
+            parser.advance(&mut *term, text.as_bytes());
+        }
+        session.scroll(3);
+        let offset = {
+            let term = session.term.lock().unwrap();
+            term.renderable_content().display_offset
+        };
+        assert!(offset > 0);
+        session.write_user_input(b"x");
+        let offset = {
+            let term = session.term.lock().unwrap();
+            term.renderable_content().display_offset
+        };
+        assert_eq!(offset, 0);
     }
 
     #[test]

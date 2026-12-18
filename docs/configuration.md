@@ -74,9 +74,9 @@ dashboard_show_memory = true
 | `record_by_default` | `true` | Писать ли лог каждой сессии по умолчанию. |
 | `show_events` | `false` | Открывать панель событий при старте. |
 | `restore_workspace` | `true` | Восстанавливать вкладки и панели при следующем запуске. |
-| `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. |
+| `persistent_sessions` | `false` | Запускать панели в GNU `screen`, чтобы продолжать их после закрытия Blazar. Screen-клиент отключает alternate screen, поэтому вывод остаётся в scrollback Blazar. |
 | `start_maximized` | `true` | Открывать окно развёрнутым на весь экран (не полноэкранный режим; системная панель и док остаются видны). |
-| `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды в терминале (работает и в SSH). |
+| `terminal_syntax_highlighting` | `true` | Подсвечивать shell-команды и универсально выводимый текст (время, уровни, теги, JSON, числа, `key=value`, IP/URL и др.) в терминале; работает локально, в SSH и внутри GNU `screen`. |
 | `dashboard_refresh_secs` | `15` | Период автообновления статусов на дашборде. |
 | `dashboard_show_latency` | `true` | Показывать задержку сети на плитках хостов. |
 | `dashboard_show_sessions` | `true` | Показывать активные и сохранённые сессии. |
@@ -88,10 +88,10 @@ dashboard_show_memory = true
 
 ```toml
 [theme]
-name = "dracula"   # dracula | one-dark | nord | solarized-light | github-light
+name = "dracula"   # dracula | one-dark | nord | ubuntu | solarized-light | github-light
 ```
 
-Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord; светлые: Solarized Light, GitHub Light.
+Тема меняется в «Настройки → Общие», а также через «Меню → Настройки → Тема: следующая». Тёмные темы: Dracula, One Dark, Nord, Ubuntu; светлые: Solarized Light, GitHub Light. Тема Ubuntu повторяет оформление терминала Ubuntu: фон `#300A24`, палитра Tango, оранжевый акцент Yaru, плоские кнопки заголовка, круглые кнопки управления окном и оранжевая линия у активной вкладки.
 
 ## Профили
 
@@ -171,6 +171,8 @@ post_disconnect = '...'
 - `post_disconnect` запускается после выхода процесса, когда известны `BLAZAR_EXIT_CODE` и `BLAZAR_DURATION_MS`.
 
 Для screen-сессий при повторном подключении `pre_connect`/`on_connect` пропускаются. При отсоединении Blazar от screen `post_disconnect` не выполняется, пока сессия продолжает жить.
+
+Blazar запускает screen с terminfo без alternate screen, чтобы история вывода оставалась в scrollback терминала и листалась колесом мыши.
 
 ## Скрипты
 

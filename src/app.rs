@@ -7,10 +7,12 @@ use crate::config::{
 use crate::design::{self, Palette};
 use crate::editor;
 use crate::events::{EventLog, Level, Runtime};
+use crate::evidence::EvidenceMark;
 use crate::keys::{self, GenerateKeyRequest, SshKeyInfo};
 use crate::metrics::{self, HostMetrics};
 use crate::script::decode_escapes;
 use crate::session::{EvidenceEntry, Session, SessionStatus};
+use crate::sftp::{self, Entry as SftpEntry, SftpEvent};
 use crate::terminal::{TermAction, TermSearch, Theme, show_terminal};
 use crate::trigger::{CompiledTrigger, compile_triggers};
 use crate::update::{self, InstallEvent, StagedUpdate, UpdateCheck, UpdateService};
@@ -455,6 +457,10 @@ enum Cmd {
     ToggleEvents,
     OpenPalette,
     OpenExport,
+    OpenMarkMoment,
+    OpenSftp {
+        profile: Option<String>,
+    },
     OpenManager(ManagerTab),
     OpenScripts,
     OpenQuickConnect,
@@ -870,6 +876,120 @@ struct RunOutcome {
     log: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SftpSide {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SftpJobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone)]
+struct SftpJob {
+    id: u64,
+    title: String,
+    status: SftpJobStatus,
+    message: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct SftpTask {
+    id: u64,
+    profile: Profile,
+    commands: Vec<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+enum SftpPromptKind {
+    NewDir(SftpSide),
+    Rename(SftpSide, String),
+    Chmod(SftpSide, String),
+    Delete(SftpSide, String, bool),
+    Overwrite {
+        upload: bool,
+        local_path: PathBuf,
+        remote_path: String,
+        is_dir: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum SftpUiAction {
+    OpenProfile(String),
+    Navigate(SftpSide, String),
+    Refresh,
+    Home(SftpSide),
+    Close,
+    Upload,
+    Download,
+    NewDir(SftpSide),
+    Rename(SftpSide, String),
+    Delete(SftpSide, String, bool),
+    Chmod(SftpSide, String),
+    CancelJob(u64),
+}
+
+#[derive(Clone, Debug)]
+struct SftpPrompt {
+    kind: SftpPromptKind,
+    text: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct SftpState {
+    open: bool,
+    profile_name: String,
+    local_path: PathBuf,
+    remote_path: String,
+    local_entries: Vec<SftpEntry>,
+    remote_entries: Vec<SftpEntry>,
+    local_selected: Option<String>,
+    remote_selected: Option<String>,
+    active_side: SftpSide,
+    show_hidden: bool,
+    filter: String,
+    local_loading: bool,
+    remote_loading: bool,
+    local_error: Option<String>,
+    remote_error: Option<String>,
+    jobs: Vec<SftpJob>,
+    prompt: Option<SftpPrompt>,
+}
+
+impl Default for SftpState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            profile_name: String::new(),
+            local_path: config::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            remote_path: String::new(),
+            local_entries: Vec::new(),
+            remote_entries: Vec::new(),
+            local_selected: None,
+            remote_selected: None,
+            active_side: SftpSide::Remote,
+            show_hidden: false,
+            filter: String::new(),
+            local_loading: false,
+            remote_loading: false,
+            local_error: None,
+            remote_error: None,
+            jobs: Vec::new(),
+            prompt: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct UndoState {
     label: String,
@@ -1062,6 +1182,15 @@ pub struct BlazarApp {
     run_tx: Sender<(usize, RunOutcome)>,
     run_rx: Receiver<(usize, RunOutcome)>,
     run_notice: Option<Notice>,
+    evidence_marks: Vec<EvidenceMark>,
+    mark_dialog: Option<String>,
+    sftp: SftpState,
+    sftp_tx: Sender<SftpEvent>,
+    sftp_rx: Receiver<SftpEvent>,
+    sftp_queue: VecDeque<SftpTask>,
+    sftp_running: usize,
+    next_sftp_job_id: u64,
+    terminal_focused: bool,
     allow_close: bool,
     terminate_screen_on_exit: bool,
     // Bounded host probing pool.
@@ -1145,6 +1274,7 @@ impl BlazarApp {
         let (probe_tx, probe_rx) = mpsc::channel();
         let (metrics_jobs_tx, metrics_jobs_rx) = mpsc::channel();
         let (run_tx, run_rx) = mpsc::channel();
+        let (sftp_tx, sftp_rx) = mpsc::channel();
         let show_events = cfg.general.show_events;
         let triggers = compile_triggers(&cfg.triggers, &runtime);
         let theme = Theme::by_name(&cfg.theme.name);
@@ -1313,6 +1443,15 @@ impl BlazarApp {
             run_tx,
             run_rx,
             run_notice: None,
+            evidence_marks: Vec::new(),
+            mark_dialog: None,
+            sftp: SftpState::default(),
+            sftp_tx,
+            sftp_rx,
+            sftp_queue: VecDeque::new(),
+            sftp_running: 0,
+            next_sftp_job_id: 1,
+            terminal_focused: false,
             allow_close: false,
             terminate_screen_on_exit: false,
             probe_queue: VecDeque::new(),
@@ -1326,6 +1465,7 @@ impl BlazarApp {
         };
 
         app.load_archive();
+        app.load_evidence_marks();
         let had_sessions = !app.archive.is_empty();
         app.load_saved_tabs();
         // Make session ids unique across Blazar windows/processes: otherwise
@@ -1401,6 +1541,9 @@ impl BlazarApp {
         }
         if std::env::var_os("BLAZAR_DEMO_DASHBOARD").is_some() {
             app.open_dashboard();
+        }
+        if std::env::var_os("BLAZAR_DEMO_SFTP").is_some() {
+            app.open_sftp(None);
         }
         if let Ok(value) = std::env::var("BLAZAR_DEMO_SETTINGS") {
             if value == "scripts" {
@@ -1500,6 +1643,107 @@ impl BlazarApp {
             self.config_blocked = true;
         }
         self.config_issue_open = true;
+    }
+
+    fn load_evidence_marks(&mut self) {
+        let path = self.data_dir.join("evidence-marks.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if let Ok(marks) = serde_json::from_str::<Vec<EvidenceMark>>(&text) {
+            self.evidence_marks = marks;
+        }
+    }
+
+    fn save_evidence_marks(&self) {
+        let path = self.data_dir.join("evidence-marks.json");
+        if let Ok(text) = serde_json::to_string_pretty(&self.evidence_marks) {
+            let _ = config::write_private_atomic(&path, &text);
+        }
+    }
+
+    fn mark_moment_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut text) = self.mark_dialog.clone() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("blazar-mark-moment"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new("Отметить момент")
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Комментарий попадёт в события и manifest.json следующего экспорта evidence.",
+                    )
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text("например: воспроизведён дефект, логи сняты")
+                        .desired_width(f32::INFINITY),
+                );
+                if !response.has_focus() {
+                    response.request_focus();
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    let button = ui.add(
+                        egui::Button::new(
+                            RichText::new("Отметить").color(palette.on_accent()),
+                        )
+                        .fill(palette.accent),
+                    );
+                    if button.clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        if cancel {
+            self.mark_dialog = None;
+            return;
+        }
+        if submit {
+            let comment = text.trim().to_owned();
+            let comment = if comment.is_empty() {
+                "момент без комментария".to_owned()
+            } else {
+                comment
+            };
+            let mark = EvidenceMark {
+                at: Local::now().to_rfc3339(),
+                comment: comment.clone(),
+            };
+            self.evidence_marks.push(mark);
+            self.save_evidence_marks();
+            self.runtime.events.push(
+                "evidence",
+                Level::Info,
+                format!("отметка момента: {comment}"),
+            );
+            self.mark_dialog = None;
+            self.notify("Момент отмечен; он попадёт в evidence при экспорте.", false);
+        } else {
+            self.mark_dialog = Some(text);
+        }
     }
 
     /// Save config.toml only if it was not changed by another Blazar window.
@@ -2664,6 +2908,8 @@ impl BlazarApp {
             || self.confirm_dialog.is_some()
             || self.close_confirm.is_some()
             || self.worker_is_open()
+            || self.sftp.prompt.is_some()
+            || self.mark_dialog.is_some()
         {
             if escape(ctx) {
                 if self.config_conflict_open {
@@ -2677,6 +2923,10 @@ impl BlazarApp {
                     self.dirty_guard = None;
                 } else if self.pending_paste.is_some() {
                     self.pending_paste = None;
+                } else if self.sftp.prompt.is_some() {
+                    self.sftp.prompt = None;
+                } else if self.mark_dialog.is_some() {
+                    self.mark_dialog = None;
                 }
                 // config_issue_open requires an explicit choice.
             }
@@ -2783,6 +3033,108 @@ impl BlazarApp {
                 return;
             }
             // Other global shortcuts are still available while search is open.
+        }
+
+        if self.sftp.open
+            && !self.terminal_focused
+            && !ctx.any_popup_open()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
+                self.sftp_refresh();
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F6)) {
+                self.sftp.active_side = match self.sftp.active_side {
+                    SftpSide::Local => SftpSide::Remote,
+                    SftpSide::Remote => SftpSide::Local,
+                };
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F7)) {
+                self.sftp.prompt = Some(SftpPrompt {
+                    kind: SftpPromptKind::NewDir(self.sftp.active_side),
+                    text: String::new(),
+                    error: None,
+                });
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F8)) {
+                match self.sftp.active_side {
+                    SftpSide::Local => {
+                        if let Some(name) = self.sftp.local_selected.clone() {
+                            let is_dir = self
+                                .sftp
+                                .local_entries
+                                .iter()
+                                .find(|entry| entry.name == name)
+                                .is_some_and(|entry| entry.is_dir);
+                            self.sftp.prompt = Some(SftpPrompt {
+                                kind: SftpPromptKind::Delete(SftpSide::Local, name, is_dir),
+                                text: String::new(),
+                                error: None,
+                            });
+                        }
+                    }
+                    SftpSide::Remote => {
+                        if let Some(name) = self.sftp.remote_selected.clone() {
+                            let is_dir = self
+                                .sftp
+                                .remote_entries
+                                .iter()
+                                .find(|entry| entry.name == name)
+                                .is_some_and(|entry| entry.is_dir);
+                            self.sftp.prompt = Some(SftpPrompt {
+                                kind: SftpPromptKind::Delete(SftpSide::Remote, name, is_dir),
+                                text: String::new(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                let (side, selected, entries) = match self.sftp.active_side {
+                    SftpSide::Local => (
+                        SftpSide::Local,
+                        self.sftp.local_selected.clone(),
+                        self.sftp.local_entries.clone(),
+                    ),
+                    SftpSide::Remote => (
+                        SftpSide::Remote,
+                        self.sftp.remote_selected.clone(),
+                        self.sftp.remote_entries.clone(),
+                    ),
+                };
+                if let Some(name) = selected
+                    && entries
+                        .iter()
+                        .find(|entry| entry.name == name)
+                        .is_some_and(|entry| entry.is_dir)
+                {
+                    let path = match side {
+                        SftpSide::Local => self.sftp.local_path.join(&name).display().to_string(),
+                        SftpSide::Remote => sftp::remote_join(&self.sftp.remote_path, &name),
+                    };
+                    self.sftp_navigate(side, path);
+                }
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)) {
+                let side = self.sftp.active_side;
+                let path = match side {
+                    SftpSide::Local => self
+                        .sftp
+                        .local_path
+                        .parent()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "/".to_owned()),
+                    SftpSide::Remote => sftp::remote_parent(&self.sftp.remote_path),
+                };
+                self.sftp_navigate(side, path);
+                return;
+            }
         }
 
         let key_bindings = self.cfg.general.key_bindings.clone();
@@ -2948,6 +3300,735 @@ impl BlazarApp {
         self.focused_session = Some(id);
     }
 
+    fn sftp_profile(&self, name: &str) -> Option<Profile> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.kind == ProfileKind::Ssh && profile.name == name)
+            .cloned()
+            .or_else(|| {
+                self.cfg
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.kind == ProfileKind::Ssh && profile.name == name)
+                    .cloned()
+            })
+    }
+
+    fn open_sftp(&mut self, profile: Option<String>) {
+        let active_profile = self
+            .active_session_id()
+            .and_then(|id| self.sessions.get(&id))
+            .map(|session| session.profile.name.clone())
+            .filter(|name| self.sftp_profile(name).is_some());
+        let fallback = self
+            .profiles
+            .iter()
+            .find(|profile| profile.kind == ProfileKind::Ssh)
+            .map(|profile| profile.name.clone());
+        let Some(profile_name) = profile.or(active_profile).or(fallback) else {
+            self.notify(
+                "Нет SSH-профилей. Добавьте подключение в менеджере, чтобы открыть SFTP.",
+                true,
+            );
+            return;
+        };
+        if self.sftp.open && self.sftp.profile_name == profile_name {
+            self.sftp_refresh();
+            return;
+        }
+        if self.sftp.open {
+            self.close_sftp();
+        }
+        let local_path = config::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        self.sftp = SftpState {
+            open: true,
+            profile_name: profile_name.clone(),
+            local_path,
+            ..Default::default()
+        };
+        self.runtime.events.push(
+            "sftp",
+            Level::Info,
+            format!("открыт SFTP для профиля «{profile_name}»"),
+        );
+        self.sftp_refresh();
+    }
+
+    fn close_sftp(&mut self) {
+        self.sftp.open = false;
+        self.sftp.prompt = None;
+        for job in &self.sftp.jobs {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.sftp_queue.clear();
+    }
+
+    fn sftp_refresh(&mut self) {
+        self.sftp_refresh_local();
+        self.sftp_refresh_remote();
+    }
+
+    fn sftp_refresh_local(&mut self) {
+        let path = self.sftp.local_path.clone();
+        let tx = self.sftp_tx.clone();
+        self.sftp.local_loading = true;
+        self.sftp.local_error = None;
+        thread::spawn(move || {
+            let result = sftp::list_local(&path);
+            let _ = tx.send(SftpEvent::LocalList { path, result });
+        });
+    }
+
+    fn sftp_refresh_remote(&mut self) {
+        let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+            self.sftp.remote_error =
+                Some(format!("Профиль «{}» не найден.", self.sftp.profile_name));
+            return;
+        };
+        let cfg = self.cfg.clone();
+        let data_dir = self.data_dir.clone();
+        let tx = self.sftp_tx.clone();
+        let requested = self.sftp.remote_path.clone();
+        self.sftp.remote_loading = true;
+        self.sftp.remote_error = None;
+        thread::spawn(move || {
+            let path = if requested.trim().is_empty() {
+                match sftp::remote_pwd(&profile, &cfg, &data_dir) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = tx.send(SftpEvent::RemoteList {
+                            path: String::new(),
+                            result: Err(err),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                requested
+            };
+            let result = sftp::list_remote(&profile, &cfg, &data_dir, &path);
+            let _ = tx.send(SftpEvent::RemoteList { path, result });
+        });
+    }
+
+    fn sftp_poll(&mut self) {
+        while let Ok(event) = self.sftp_rx.try_recv() {
+            match event {
+                SftpEvent::LocalList { path, result } => {
+                    if path != self.sftp.local_path {
+                        continue;
+                    }
+                    self.sftp.local_loading = false;
+                    match result {
+                        Ok(entries) => {
+                            self.sftp.local_entries = entries;
+                            self.sftp.local_error = None;
+                            if let Some(selected) = &self.sftp.local_selected
+                                && !self
+                                    .sftp
+                                    .local_entries
+                                    .iter()
+                                    .any(|entry| &entry.name == selected)
+                            {
+                                self.sftp.local_selected = None;
+                            }
+                        }
+                        Err(err) => {
+                            self.sftp.local_entries.clear();
+                            self.sftp.local_error = Some(err);
+                        }
+                    }
+                }
+                SftpEvent::RemoteList { path, result } => {
+                    self.sftp.remote_loading = false;
+                    match result {
+                        Ok(entries) => {
+                            if !path.is_empty() {
+                                self.sftp.remote_path = path;
+                            }
+                            self.sftp.remote_entries = entries;
+                            self.sftp.remote_error = None;
+                            if let Some(selected) = &self.sftp.remote_selected
+                                && !self
+                                    .sftp
+                                    .remote_entries
+                                    .iter()
+                                    .any(|entry| &entry.name == selected)
+                            {
+                                self.sftp.remote_selected = None;
+                            }
+                        }
+                        Err(err) => {
+                            self.sftp.remote_entries.clear();
+                            self.sftp.remote_error = Some(err);
+                        }
+                    }
+                }
+                SftpEvent::JobDone {
+                    id,
+                    result,
+                    cancelled,
+                } => {
+                    if let Some(job) = self.sftp.jobs.iter_mut().find(|job| job.id == id) {
+                        if cancelled {
+                            job.status = SftpJobStatus::Cancelled;
+                            job.message = Some("Отменено".into());
+                        } else {
+                            match result {
+                                Ok(_) => {
+                                    job.status = SftpJobStatus::Done;
+                                    job.message = None;
+                                }
+                                Err(err) => {
+                                    job.status = SftpJobStatus::Failed;
+                                    job.message = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    self.sftp_running = self.sftp_running.saturating_sub(1);
+                    if self.sftp.open {
+                        self.sftp_refresh();
+                    }
+                }
+            }
+        }
+        self.sftp_pump();
+    }
+
+    fn sftp_enqueue(
+        &mut self,
+        profile: Profile,
+        title: String,
+        commands: Vec<String>,
+        event_text: String,
+    ) {
+        let id = self.next_sftp_job_id;
+        self.next_sftp_job_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sftp.jobs.push(SftpJob {
+            id,
+            title,
+            status: SftpJobStatus::Queued,
+            message: None,
+            cancel: cancel.clone(),
+        });
+        self.runtime.events.push("sftp", Level::Info, event_text);
+        self.sftp_queue.push_back(SftpTask {
+            id,
+            profile,
+            commands,
+            cancel,
+        });
+        self.sftp_pump();
+    }
+
+    fn sftp_pump(&mut self) {
+        const MAX_PARALLEL: usize = 1;
+        while self.sftp_running < MAX_PARALLEL {
+            let Some(task) = self.sftp_queue.pop_front() else {
+                break;
+            };
+            if task.cancel.load(Ordering::SeqCst) {
+                if let Some(job) = self.sftp.jobs.iter_mut().find(|job| job.id == task.id) {
+                    job.status = SftpJobStatus::Cancelled;
+                    job.message = Some("Отменено".into());
+                }
+                continue;
+            }
+            if let Some(job) = self.sftp.jobs.iter_mut().find(|job| job.id == task.id) {
+                job.status = SftpJobStatus::Running;
+            }
+            self.sftp_running += 1;
+            let tx = self.sftp_tx.clone();
+            let cfg = self.cfg.clone();
+            let data_dir = self.data_dir.clone();
+            thread::spawn(move || {
+                let result = sftp::run_commands(
+                    &task.profile,
+                    &cfg,
+                    &data_dir,
+                    &task.commands,
+                    Some(&task.cancel),
+                );
+                let (result, cancelled) = match result {
+                    Ok(output) if output.cancelled => (Err("отменено".to_owned()), true),
+                    Ok(output) if output.success => (Ok(output.stdout), false),
+                    Ok(output) => (Err(sftp::output_error(&output)), false),
+                    Err(err) => (Err(err), false),
+                };
+                let _ = tx.send(SftpEvent::JobDone {
+                    id: task.id,
+                    result,
+                    cancelled,
+                });
+            });
+        }
+    }
+
+    fn sftp_cancel_job(&mut self, id: u64) {
+        if let Some(job) = self.sftp.jobs.iter().find(|job| job.id == id) {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn sftp_start_upload(&mut self) {
+        let Some(name) = self.sftp.local_selected.clone() else {
+            self.notify("Выберите локальный файл или каталог для загрузки.", true);
+            return;
+        };
+        let local_path = self.sftp.local_path.join(&name);
+        let remote_path = sftp::remote_join(&self.sftp.remote_path, &name);
+        let is_dir = local_path.is_dir();
+        if self
+            .sftp
+            .remote_entries
+            .iter()
+            .any(|entry| entry.name == name)
+        {
+            self.sftp.prompt = Some(SftpPrompt {
+                kind: SftpPromptKind::Overwrite {
+                    upload: true,
+                    local_path,
+                    remote_path,
+                    is_dir,
+                },
+                text: String::new(),
+                error: None,
+            });
+            return;
+        }
+        self.sftp_upload_now(local_path, remote_path, is_dir);
+    }
+
+    fn sftp_upload_now(&mut self, local_path: PathBuf, remote_path: String, is_dir: bool) {
+        let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+            self.notify("SSH-профиль для SFTP не найден.", true);
+            return;
+        };
+        let local = local_path.display().to_string();
+        let command = if is_dir {
+            format!(
+                "put -r {} {}",
+                sftp::quote(&local),
+                sftp::quote(&remote_path)
+            )
+        } else {
+            format!("put {} {}", sftp::quote(&local), sftp::quote(&remote_path))
+        };
+        let size = sftp::local_size(&local_path);
+        let size_label = if size > 0 {
+            format!(" ({:.1} МБ)", size as f64 / 1024.0 / 1024.0)
+        } else {
+            String::new()
+        };
+        let title = format!("Загрузка: {local}{size_label} → {remote_path}");
+        self.sftp_enqueue(
+            profile,
+            title,
+            vec![command],
+            format!("SFTP: загрузка {} → {}", local_path.display(), remote_path),
+        );
+    }
+
+    fn sftp_start_download(&mut self) {
+        let Some(name) = self.sftp.remote_selected.clone() else {
+            self.notify("Выберите удалённый файл или каталог для скачивания.", true);
+            return;
+        };
+        let remote_path = sftp::remote_join(&self.sftp.remote_path, &name);
+        let local_path = self.sftp.local_path.join(&name);
+        let is_dir = self
+            .sftp
+            .remote_entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .is_some_and(|entry| entry.is_dir);
+        if local_path.exists() {
+            self.sftp.prompt = Some(SftpPrompt {
+                kind: SftpPromptKind::Overwrite {
+                    upload: false,
+                    local_path,
+                    remote_path,
+                    is_dir,
+                },
+                text: String::new(),
+                error: None,
+            });
+            return;
+        }
+        self.sftp_download_now(local_path, remote_path, is_dir);
+    }
+
+    fn sftp_download_now(&mut self, local_path: PathBuf, remote_path: String, is_dir: bool) {
+        let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+            self.notify("SSH-профиль для SFTP не найден.", true);
+            return;
+        };
+        let local = local_path.display().to_string();
+        let command = if is_dir {
+            format!(
+                "get -r {} {}",
+                sftp::quote(&remote_path),
+                sftp::quote(&local)
+            )
+        } else {
+            format!("get {} {}", sftp::quote(&remote_path), sftp::quote(&local))
+        };
+        let title = format!("Скачивание: {remote_path} → {local}");
+        self.sftp_enqueue(
+            profile,
+            title,
+            vec![command],
+            format!(
+                "SFTP: скачивание {} → {}",
+                remote_path,
+                local_path.display()
+            ),
+        );
+    }
+
+    fn sftp_create_dir(&mut self, side: SftpSide, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Укажите имя каталога.".into());
+        }
+        if name.contains('/') {
+            return Err("Имя каталога не должно содержать /.".into());
+        }
+        match side {
+            SftpSide::Local => {
+                let target = self.sftp.local_path.join(name);
+                std::fs::create_dir(&target)
+                    .map_err(|err| format!("не удалось создать {}: {err}", target.display()))?;
+                self.sftp_refresh_local();
+                self.runtime.events.push(
+                    "sftp",
+                    Level::Info,
+                    format!("SFTP: создан локальный каталог {}", target.display()),
+                );
+            }
+            SftpSide::Remote => {
+                let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+                    return Err("SSH-профиль для SFTP не найден.".into());
+                };
+                let target = sftp::remote_join(&self.sftp.remote_path, name);
+                self.sftp_enqueue(
+                    profile,
+                    format!("Создать каталог: {target}"),
+                    vec![format!("mkdir {}", sftp::quote(&target))],
+                    format!("SFTP: создание удалённого каталога {target}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sftp_rename(
+        &mut self,
+        side: SftpSide,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("Укажите новое имя.".into());
+        }
+        if new_name.contains('/') {
+            return Err("Имя не должно содержать /.".into());
+        }
+        match side {
+            SftpSide::Local => {
+                let old = self.sftp.local_path.join(old_name);
+                let new = self.sftp.local_path.join(new_name);
+                std::fs::rename(&old, &new)
+                    .map_err(|err| format!("не удалось переименовать: {err}"))?;
+                self.sftp_refresh_local();
+                self.runtime.events.push(
+                    "sftp",
+                    Level::Info,
+                    format!("SFTP: переименование {} → {}", old.display(), new.display()),
+                );
+            }
+            SftpSide::Remote => {
+                let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+                    return Err("SSH-профиль для SFTP не найден.".into());
+                };
+                let old = sftp::remote_join(&self.sftp.remote_path, old_name);
+                let new = sftp::remote_join(&self.sftp.remote_path, new_name);
+                self.sftp_enqueue(
+                    profile,
+                    format!("Переименовать: {old} → {new}"),
+                    vec![format!(
+                        "rename {} {}",
+                        sftp::quote(&old),
+                        sftp::quote(&new)
+                    )],
+                    format!("SFTP: переименование {old} → {new}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sftp_delete(&mut self, side: SftpSide, name: &str, is_dir: bool) -> Result<(), String> {
+        match side {
+            SftpSide::Local => {
+                let target = self.sftp.local_path.join(name);
+                if is_dir {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|err| format!("не удалось удалить {}: {err}", target.display()))?;
+                } else {
+                    std::fs::remove_file(&target)
+                        .map_err(|err| format!("не удалось удалить {}: {err}", target.display()))?;
+                }
+                self.sftp_refresh_local();
+                self.runtime.events.push(
+                    "sftp",
+                    Level::Info,
+                    format!("SFTP: удалён локальный объект {}", target.display()),
+                );
+            }
+            SftpSide::Remote => {
+                let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+                    return Err("SSH-профиль для SFTP не найден.".into());
+                };
+                let target = sftp::remote_join(&self.sftp.remote_path, name);
+                let commands = sftp::remote_delete_commands(
+                    &profile,
+                    &self.cfg,
+                    &self.data_dir,
+                    &target,
+                    is_dir,
+                )?;
+                if commands.is_empty() {
+                    return Err("Не удалось определить объекты для удаления.".into());
+                }
+                self.sftp_enqueue(
+                    profile,
+                    format!("Удалить: {target}"),
+                    commands,
+                    format!("SFTP: удаление {target}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sftp_chmod(&mut self, side: SftpSide, name: &str, mode: &str) -> Result<(), String> {
+        let mode = mode.trim();
+        if mode.is_empty() || !mode.chars().all(|ch| ch.is_ascii_digit()) {
+            return Err("Режим должен состоять из восьмеричных цифр (например 644).".into());
+        }
+        match side {
+            SftpSide::Local => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let target = self.sftp.local_path.join(name);
+                    let parsed = u32::from_str_radix(mode, 8)
+                        .map_err(|_| "Некорректный восьмеричный режим.".to_owned())?;
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(parsed))
+                        .map_err(|err| format!("не удалось изменить права: {err}"))?;
+                    self.sftp_refresh_local();
+                    self.runtime.events.push(
+                        "sftp",
+                        Level::Info,
+                        format!("SFTP: chmod {mode} {}", target.display()),
+                    );
+                }
+                #[cfg(not(unix))]
+                return Err("chmod поддерживается только в Unix.".into());
+            }
+            SftpSide::Remote => {
+                let Some(profile) = self.sftp_profile(&self.sftp.profile_name) else {
+                    return Err("SSH-профиль для SFTP не найден.".into());
+                };
+                let target = sftp::remote_join(&self.sftp.remote_path, name);
+                self.sftp_enqueue(
+                    profile,
+                    format!("chmod {mode}: {target}"),
+                    vec![format!("chmod {} {}", mode, sftp::quote(&target))],
+                    format!("SFTP: chmod {mode} {target}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sftp_navigate(&mut self, side: SftpSide, path: String) {
+        match side {
+            SftpSide::Local => {
+                self.sftp.local_path = PathBuf::from(path);
+                self.sftp.local_selected = None;
+                self.sftp_refresh_local();
+            }
+            SftpSide::Remote => {
+                self.sftp.remote_path = path;
+                self.sftp.remote_selected = None;
+                self.sftp_refresh_remote();
+            }
+        }
+    }
+
+    fn sftp_home(&mut self, side: SftpSide) {
+        match side {
+            SftpSide::Local => {
+                if let Some(home) = config::home_dir() {
+                    self.sftp_navigate(SftpSide::Local, home.display().to_string());
+                }
+            }
+            SftpSide::Remote => {
+                self.sftp.remote_path.clear();
+                self.sftp.remote_selected = None;
+                self.sftp_refresh_remote();
+            }
+        }
+    }
+
+    fn sftp_prompt_modal(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.sftp.prompt.clone() else {
+            return;
+        };
+        let palette = self.palette_colors;
+        let mut text = prompt.text.clone();
+        let mut error = prompt.error.clone();
+        let mut submit = false;
+        let mut cancel = false;
+        let title = match &prompt.kind {
+            SftpPromptKind::NewDir(side) => match side {
+                SftpSide::Local => "Новый локальный каталог",
+                SftpSide::Remote => "Новый удалённый каталог",
+            },
+            SftpPromptKind::Rename(_, _) => "Переименовать",
+            SftpPromptKind::Chmod(_, _) => "Права доступа (chmod)",
+            SftpPromptKind::Delete(_, _, _) => "Удалить объект?",
+            SftpPromptKind::Overwrite { .. } => "Перезаписать существующий объект?",
+        };
+        let confirm_label = match &prompt.kind {
+            SftpPromptKind::NewDir(_) => "Создать",
+            SftpPromptKind::Rename(_, _) => "Переименовать",
+            SftpPromptKind::Chmod(_, _) => "Применить",
+            SftpPromptKind::Delete(_, _, _) => "Удалить",
+            SftpPromptKind::Overwrite { .. } => "Перезаписать",
+        };
+        let needs_text = matches!(
+            prompt.kind,
+            SftpPromptKind::NewDir(_) | SftpPromptKind::Rename(_, _) | SftpPromptKind::Chmod(_, _)
+        );
+        let message = match &prompt.kind {
+            SftpPromptKind::Delete(_, name, is_dir) => format!(
+                "Удалить {} «{name}»?",
+                if *is_dir {
+                    "каталог"
+                } else {
+                    "файл"
+                }
+            ),
+            SftpPromptKind::Overwrite {
+                upload,
+                local_path,
+                remote_path,
+                ..
+            } => {
+                let target = if *upload {
+                    remote_path.clone()
+                } else {
+                    local_path.display().to_string()
+                };
+                format!("{target} уже существует. Перезаписать?")
+            }
+            _ => "Введите значение и подтвердите.".to_owned(),
+        };
+        egui::Modal::new(egui::Id::unique("blazar-sftp-prompt"))
+            .backdrop_color(palette.scrim)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .stroke(egui::Stroke::new(1.0, palette.border)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(design::scaled(18.0))
+                        .color(palette.text),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(message).color(palette.muted));
+                if needs_text {
+                    ui.add_space(8.0);
+                    let response =
+                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+                    if !response.has_focus() && prompt.error.is_none() {
+                        response.request_focus();
+                    }
+                }
+                if let Some(error) = &error {
+                    ui.label(RichText::new(error).small().color(palette.danger));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    let button = ui.add(
+                        egui::Button::new(RichText::new(confirm_label).color(palette.on_accent()))
+                            .fill(palette.accent),
+                    );
+                    if button.clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        if cancel {
+            self.sftp.prompt = None;
+            return;
+        }
+        if !submit {
+            if needs_text {
+                self.sftp.prompt = Some(SftpPrompt {
+                    kind: prompt.kind,
+                    text,
+                    error,
+                });
+            }
+            return;
+        }
+        let result = match &prompt.kind {
+            SftpPromptKind::NewDir(side) => self.sftp_create_dir(*side, &text),
+            SftpPromptKind::Rename(side, name) => self.sftp_rename(*side, name, &text),
+            SftpPromptKind::Chmod(side, name) => self.sftp_chmod(*side, name, &text),
+            SftpPromptKind::Delete(side, name, is_dir) => self.sftp_delete(*side, name, *is_dir),
+            SftpPromptKind::Overwrite {
+                upload,
+                local_path,
+                remote_path,
+                is_dir,
+            } => {
+                if *upload {
+                    self.sftp_upload_now(local_path.clone(), remote_path.clone(), *is_dir);
+                } else {
+                    self.sftp_download_now(local_path.clone(), remote_path.clone(), *is_dir);
+                }
+                Ok(())
+            }
+        };
+        match result {
+            Ok(()) => self.sftp.prompt = None,
+            Err(err) => {
+                error = Some(err);
+                self.sftp.prompt = Some(SftpPrompt {
+                    kind: prompt.kind,
+                    text,
+                    error,
+                });
+            }
+        }
+    }
+
     fn open_export_window(&mut self) {
         self.show_dashboard = false;
         self.show_settings = false;
@@ -3013,6 +4094,8 @@ impl BlazarApp {
             || self.pending_paste.is_some()
             || self.show_run_results
             || self.terminal_search.is_some()
+            || self.sftp.prompt.is_some()
+            || self.mark_dialog.is_some()
     }
 
     fn close_floating_windows(&mut self) {
@@ -3803,6 +4886,396 @@ impl BlazarApp {
             }
             ConfirmAction::OpenManager => {
                 self.open_manager(ManagerTab::Connections);
+            }
+        }
+    }
+
+    fn sftp_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.sftp.open {
+            return;
+        }
+        let palette = self.palette_colors;
+        let profiles: Vec<(String, String)> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.kind == ProfileKind::Ssh)
+            .map(|profile| (profile.name.clone(), profile.subtitle()))
+            .collect();
+        let original_profile = self.sftp.profile_name.clone();
+        let mut profile_name = self.sftp.profile_name.clone();
+        let local_path = self.sftp.local_path.clone();
+        let remote_path = self.sftp.remote_path.clone();
+        let mut local_selected = self.sftp.local_selected.clone();
+        let mut remote_selected = self.sftp.remote_selected.clone();
+        let mut active_side = self.sftp.active_side;
+        let mut show_hidden = self.sftp.show_hidden;
+        let mut filter = self.sftp.filter.clone();
+        let local_entries = self.sftp.local_entries.clone();
+        let remote_entries = self.sftp.remote_entries.clone();
+        let local_loading = self.sftp.local_loading;
+        let remote_loading = self.sftp.remote_loading;
+        let local_error = self.sftp.local_error.clone();
+        let remote_error = self.sftp.remote_error.clone();
+        let jobs = self.sftp.jobs.clone();
+        let mut actions: Vec<SftpUiAction> = Vec::new();
+
+        egui::Panel::right("blazar-sftp")
+            .resizable(true)
+            .default_size(700.0)
+            .min_size(480.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.panel)
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("SFTP")
+                            .size(design::scaled(15.0))
+                            .color(palette.text),
+                    );
+                    ui.label(
+                        RichText::new("файловый менеджер")
+                            .small()
+                            .color(palette.muted),
+                    );
+                    ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+                        if design::icon_button(
+                            ui,
+                            &palette,
+                            design::Icon::Close,
+                            false,
+                            "Закрыть SFTP",
+                        )
+                        .clicked()
+                        {
+                            actions.push(SftpUiAction::Close);
+                        }
+                        if ui.button("Обновить").clicked() {
+                            actions.push(SftpUiAction::Refresh);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Профиль").small().color(palette.muted));
+                    egui::ComboBox::from_id_salt("sftp-profile")
+                        .selected_text(
+                            profiles
+                                .iter()
+                                .find(|(name, _)| name == &profile_name)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| "нет SSH-профиля".to_owned()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (name, subtitle) in &profiles {
+                                ui.selectable_value(
+                                    &mut profile_name,
+                                    name.clone(),
+                                    format!("{name} · {subtitle}"),
+                                );
+                            }
+                        });
+                    ui.checkbox(&mut show_hidden, "Скрытые");
+                    ui.label(RichText::new("Фильтр").small().color(palette.muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter)
+                            .hint_text("имя")
+                            .desired_width(140.0),
+                    );
+                });
+                ui.separator();
+                let filter_lower = filter.trim().to_lowercase();
+                let visible = |entry: &SftpEntry| -> bool {
+                    (show_hidden || !entry.name.starts_with('.'))
+                        && (filter_lower.is_empty()
+                            || entry.name.to_lowercase().contains(&filter_lower))
+                };
+                ui.columns(2, |columns| {
+                    // Local pane.
+                    {
+                        let ui = &mut columns[0];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Локально")
+                                    .color(if active_side == SftpSide::Local {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .small(),
+                            );
+                            if ui.button("↑").on_hover_text("Вверх").clicked() {
+                                let parent = local_path
+                                    .parent()
+                                    .map(|path| path.to_path_buf())
+                                    .unwrap_or_else(|| PathBuf::from("/"));
+                                actions.push(SftpUiAction::Navigate(
+                                    SftpSide::Local,
+                                    parent.display().to_string(),
+                                ));
+                            }
+                            if ui.button("Домой").clicked() {
+                                actions.push(SftpUiAction::Home(SftpSide::Local));
+                            }
+                            if ui.button("Обновить").clicked() {
+                                actions.push(SftpUiAction::Refresh);
+                            }
+                        });
+                        ui.label(
+                            RichText::new(local_path.display().to_string())
+                                .monospace()
+                                .small()
+                                .color(palette.muted),
+                        );
+                        if local_loading {
+                            ui.label(RichText::new("Чтение…").small().color(palette.muted));
+                        }
+                        if let Some(error) = &local_error {
+                            ui.label(RichText::new(error).small().color(palette.danger));
+                        }
+                        let list_height = (ui.available_height() - 150.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sftp-local-list")
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in local_entries.iter().filter(|entry| visible(entry)) {
+                                    let label = entry_label(entry);
+                                    let selected = local_selected.as_deref()
+                                        == Some(entry.name.as_str());
+                                    let response =
+                                        ui.selectable_label(selected, label);
+                                    if response.clicked() {
+                                        local_selected = Some(entry.name.clone());
+                                        active_side = SftpSide::Local;
+                                    }
+                                    if response.double_clicked() && entry.is_dir {
+                                        actions.push(SftpUiAction::Navigate(
+                                            SftpSide::Local,
+                                            local_path.join(&entry.name).display().to_string(),
+                                        ));
+                                    }
+                                }
+                            });
+                    }
+                    // Remote pane.
+                    {
+                        let ui = &mut columns[1];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Удалённо")
+                                    .color(if active_side == SftpSide::Remote {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .small(),
+                            );
+                            if ui.button("↑").on_hover_text("Вверх").clicked() {
+                                actions.push(SftpUiAction::Navigate(
+                                    SftpSide::Remote,
+                                    sftp::remote_parent(&remote_path),
+                                ));
+                            }
+                            if ui.button("Домой").clicked() {
+                                actions.push(SftpUiAction::Home(SftpSide::Remote));
+                            }
+                            if ui.button("Обновить").clicked() {
+                                actions.push(SftpUiAction::Refresh);
+                            }
+                        });
+                        ui.label(
+                            RichText::new(if remote_path.is_empty() {
+                                "…".to_owned()
+                            } else {
+                                remote_path.clone()
+                            })
+                            .monospace()
+                            .small()
+                            .color(palette.muted),
+                        );
+                        if remote_loading {
+                            ui.label(RichText::new("Чтение…").small().color(palette.muted));
+                        }
+                        if let Some(error) = &remote_error {
+                            ui.label(RichText::new(error).small().color(palette.danger));
+                        }
+                        let list_height = (ui.available_height() - 150.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sftp-remote-list")
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in remote_entries.iter().filter(|entry| visible(entry)) {
+                                    let label = entry_label(entry);
+                                    let selected = remote_selected.as_deref()
+                                        == Some(entry.name.as_str());
+                                    let response =
+                                        ui.selectable_label(selected, label);
+                                    if response.clicked() {
+                                        remote_selected = Some(entry.name.clone());
+                                        active_side = SftpSide::Remote;
+                                    }
+                                    if response.double_clicked() && entry.is_dir {
+                                        actions.push(SftpUiAction::Navigate(
+                                            SftpSide::Remote,
+                                            sftp::remote_join(&remote_path, &entry.name),
+                                        ));
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    let local_selected_is_dir = local_selected.as_ref().is_some_and(|name| {
+                        local_entries
+                            .iter()
+                            .find(|entry| &entry.name == name)
+                            .is_some_and(|entry| entry.is_dir)
+                    });
+                    let remote_selected_is_dir = remote_selected.as_ref().is_some_and(|name| {
+                        remote_entries
+                            .iter()
+                            .find(|entry| &entry.name == name)
+                            .is_some_and(|entry| entry.is_dir)
+                    });
+                    if ui
+                        .add_enabled(local_selected.is_some(), egui::Button::new("Загрузить →"))
+                        .on_hover_text("Загрузить выбранный локальный файл или каталог")
+                        .clicked()
+                    {
+                        actions.push(SftpUiAction::Upload);
+                    }
+                    if ui
+                        .add_enabled(remote_selected.is_some(), egui::Button::new("← Скачать"))
+                        .on_hover_text("Скачать выбранный удалённый файл или каталог")
+                        .clicked()
+                    {
+                        actions.push(SftpUiAction::Download);
+                    }
+                    if ui.button("Новый каталог").clicked() {
+                        actions.push(SftpUiAction::NewDir(active_side));
+                    }
+                    let active_selected = match active_side {
+                        SftpSide::Local => local_selected.clone(),
+                        SftpSide::Remote => remote_selected.clone(),
+                    };
+                    let active_is_dir = match active_side {
+                        SftpSide::Local => local_selected_is_dir,
+                        SftpSide::Remote => remote_selected_is_dir,
+                    };
+                    if let Some(name) = &active_selected {
+                        if ui.button("Переименовать").clicked() {
+                            actions.push(SftpUiAction::Rename(active_side, name.clone()));
+                        }
+                        if ui.button("Удалить").clicked() {
+                            actions.push(SftpUiAction::Delete(
+                                active_side,
+                                name.clone(),
+                                active_is_dir,
+                            ));
+                        }
+                        if active_side == SftpSide::Remote && ui.button("chmod").clicked() {
+                            actions.push(SftpUiAction::Chmod(SftpSide::Remote, name.clone()));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Очередь передач: {}/{}",
+                        jobs.iter()
+                            .filter(|job| matches!(job.status, SftpJobStatus::Done))
+                            .count(),
+                        jobs.len()
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
+                for job in jobs.iter().rev().take(5) {
+                    ui.horizontal(|ui| {
+                        let (status_text, color) = match job.status {
+                            SftpJobStatus::Queued => ("в очереди", palette.muted),
+                            SftpJobStatus::Running => ("выполняется", palette.accent),
+                            SftpJobStatus::Done => ("готово", palette.success),
+                            SftpJobStatus::Failed => ("ошибка", palette.danger),
+                            SftpJobStatus::Cancelled => ("отменено", palette.warn),
+                        };
+                        ui.label(RichText::new(&job.title).small().color(palette.text));
+                        ui.label(RichText::new(status_text).small().color(color));
+                        if matches!(job.status, SftpJobStatus::Queued | SftpJobStatus::Running) {
+                            if matches!(job.status, SftpJobStatus::Running) {
+                                ui.add(egui::ProgressBar::new(0.0).animate(true));
+                            }
+                            if ui.button("Отмена").clicked() {
+                                actions.push(SftpUiAction::CancelJob(job.id));
+                            }
+                        }
+                        if let Some(message) = &job.message {
+                            ui.label(RichText::new(message).small().color(palette.danger));
+                        }
+                    });
+                }
+                ui.label(
+                    RichText::new(
+                        "F5 обновить, F6 переключить панель, F7 каталог, F8 удалить, Enter — войти, Backspace — вверх. Клавиши не перехватываются, пока фокус в терминале.",
+                    )
+                    .small()
+                    .color(palette.muted),
+                );
+            });
+
+        self.sftp.show_hidden = show_hidden;
+        self.sftp.filter = filter;
+        self.sftp.local_selected = local_selected;
+        self.sftp.remote_selected = remote_selected;
+        self.sftp.active_side = active_side;
+        self.sftp.local_path = local_path;
+        self.sftp.remote_path = remote_path;
+        if profile_name != original_profile {
+            actions.insert(0, SftpUiAction::OpenProfile(profile_name));
+        }
+        for action in actions {
+            match action {
+                SftpUiAction::OpenProfile(name) => self.open_sftp(Some(name)),
+                SftpUiAction::Navigate(side, path) => self.sftp_navigate(side, path),
+                SftpUiAction::Refresh => self.sftp_refresh(),
+                SftpUiAction::Home(side) => self.sftp_home(side),
+                SftpUiAction::Close => self.close_sftp(),
+                SftpUiAction::Upload => self.sftp_start_upload(),
+                SftpUiAction::Download => self.sftp_start_download(),
+                SftpUiAction::NewDir(side) => {
+                    self.sftp.prompt = Some(SftpPrompt {
+                        kind: SftpPromptKind::NewDir(side),
+                        text: String::new(),
+                        error: None,
+                    });
+                }
+                SftpUiAction::Rename(side, name) => {
+                    self.sftp.prompt = Some(SftpPrompt {
+                        kind: SftpPromptKind::Rename(side, name.clone()),
+                        text: name,
+                        error: None,
+                    });
+                }
+                SftpUiAction::Delete(side, name, is_dir) => {
+                    self.sftp.prompt = Some(SftpPrompt {
+                        kind: SftpPromptKind::Delete(side, name, is_dir),
+                        text: String::new(),
+                        error: None,
+                    });
+                }
+                SftpUiAction::Chmod(side, name) => {
+                    self.sftp.prompt = Some(SftpPrompt {
+                        kind: SftpPromptKind::Chmod(side, name),
+                        text: "644".to_owned(),
+                        error: None,
+                    });
+                }
+                SftpUiAction::CancelJob(id) => self.sftp_cancel_job(id),
             }
         }
     }
@@ -5105,6 +6578,10 @@ impl BlazarApp {
                 cmds.push(Cmd::OpenSessions);
                 egui::Popup::close_all(ui.ctx());
             }
+            if ui.button("SFTP и файловый менеджер").clicked() {
+                cmds.push(Cmd::OpenSftp { profile: None });
+                egui::Popup::close_all(ui.ctx());
+            }
             if ui.button("Новый хост…").clicked() {
                 cmds.push(Cmd::OpenQuickConnect);
                 egui::Popup::close_all(ui.ctx());
@@ -5142,6 +6619,10 @@ impl BlazarApp {
             }
             if ui.button("Экспорт доказательств (Ctrl+Shift+E)").clicked() {
                 cmds.push(Cmd::OpenExport);
+                egui::Popup::close_all(ui.ctx());
+            }
+            if ui.button("Отметить момент в evidence").clicked() {
+                cmds.push(Cmd::OpenMarkMoment);
                 egui::Popup::close_all(ui.ctx());
             }
         });
@@ -5787,6 +7268,16 @@ impl BlazarApp {
             label: "Экспорт доказательств".into(),
             detail: "записи, manifest.json и events.log".into(),
             cmd: Cmd::OpenExport,
+        });
+        items.push(PaletteItem {
+            label: "Отметить момент в evidence".into(),
+            detail: "комментарий в manifest и события".into(),
+            cmd: Cmd::OpenMarkMoment,
+        });
+        items.push(PaletteItem {
+            label: "SFTP и файловый менеджер".into(),
+            detail: "файлы локально и на SSH-хосте".into(),
+            cmd: Cmd::OpenSftp { profile: None },
         });
         items.push(PaletteItem {
             label: "Закрыть активную вкладку".into(),
@@ -10769,7 +12260,13 @@ impl BlazarApp {
             &self.data_dir.join("events"),
             &self.runtime.events.snapshot(),
         );
-        match crate::evidence::export_evidence(&dir, &self.archive, &screens, &events) {
+        match crate::evidence::export_evidence_with_marks(
+            &dir,
+            &self.archive,
+            &screens,
+            &events,
+            &self.evidence_marks,
+        ) {
             Ok(stats) => {
                 let status = format!(
                     "Скопировано записей: {}, снимков экрана: {}. Записаны manifest.json и events.log в {}.",
@@ -11432,6 +12929,10 @@ impl BlazarApp {
             Cmd::ToggleEvents => self.show_events = !self.show_events,
             Cmd::OpenPalette => self.open_palette(),
             Cmd::OpenExport => self.open_export_window(),
+            Cmd::OpenMarkMoment => {
+                self.mark_dialog = Some(String::new());
+            }
+            Cmd::OpenSftp { profile } => self.open_sftp(profile),
             Cmd::OpenManager(tab) => self.open_manager(tab),
             Cmd::SaveUnsavedSession(id) => self.open_manager_for_unsaved(id),
             Cmd::OpenScripts => self.open_scripts(),
@@ -11902,6 +13403,20 @@ fn pane_header(
                             false,
                             "Закрыть панель",
                         );
+                        if session.profile.kind == ProfileKind::Ssh
+                            && design::icon_button(
+                                ui,
+                                palette,
+                                design::Icon::Folder,
+                                false,
+                                "Открыть SFTP рядом с панелью",
+                            )
+                            .clicked()
+                        {
+                            cmds.push(Cmd::OpenSftp {
+                                profile: Some(session.profile.name.clone()),
+                            });
+                        }
                         if close.clicked() {
                             cmds.push(Cmd::ClosePane(session.id));
                         }
@@ -12019,6 +13534,27 @@ fn parse_shortcut(value: &str) -> Option<egui::KeyboardShortcut> {
     Some(egui::KeyboardShortcut::new(modifiers, key?))
 }
 
+fn entry_label(entry: &SftpEntry) -> String {
+    let icon = if entry.is_dir { "📁" } else { "📄" };
+    let size = if entry.is_dir {
+        String::new()
+    } else {
+        entry
+            .size
+            .map(|size| {
+                if size >= 1024 * 1024 {
+                    format!("  {:.1} МБ", size as f64 / 1024.0 / 1024.0)
+                } else if size >= 1024 {
+                    format!("  {:.1} КБ", size as f64 / 1024.0)
+                } else {
+                    format!("  {size} Б")
+                }
+            })
+            .unwrap_or_default()
+    };
+    format!("{icon} {}{size}", entry.name)
+}
+
 fn manager_field(
     ui: &mut egui::Ui,
     label: &str,
@@ -12125,6 +13661,7 @@ impl eframe::App for BlazarApp {
         self.top_bar(ui, &mut cmds);
         self.handle_tab_drag(&ctx);
         self.status_bar(ui, &mut cmds);
+        self.sftp_panel(ui);
         if self.show_events && !self.show_dashboard {
             self.events_panel(ui, &mut cmds);
         }
@@ -12381,6 +13918,7 @@ impl eframe::App for BlazarApp {
         if let Some(id) = focused_after {
             self.focused_session = Some(id);
         }
+        self.terminal_focused = focused_after.is_some();
 
         self.palette_window(&ctx, &mut cmds);
         self.export_window(&ctx, &mut cmds);
@@ -12398,6 +13936,8 @@ impl eframe::App for BlazarApp {
         self.close_confirm_modal(&ctx);
         self.dirty_guard_modal(&ctx);
         self.paste_confirm_modal(&ctx);
+        self.sftp_prompt_modal(&ctx);
+        self.mark_moment_modal(&ctx);
         self.run_results_window(&ctx);
         self.toast_bar(&ctx);
 
@@ -12415,6 +13955,7 @@ impl eframe::App for BlazarApp {
         self.poll_completed_sessions();
         self.poll_probes();
         self.poll_script_runs();
+        self.sftp_poll();
         if self.show_dashboard {
             let jitter = Duration::from_millis((std::process::id() as u64 * 137) % 3000);
             let interval =

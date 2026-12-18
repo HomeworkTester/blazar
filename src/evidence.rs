@@ -4,7 +4,14 @@ use crate::config;
 use crate::events::EventEntry;
 use crate::session::EvidenceEntry;
 use chrono::Local;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidenceMark {
+    pub at: String,
+    pub comment: String,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExportStats {
@@ -16,11 +23,14 @@ pub struct ExportStats {
 /// manifest with per-file SHA-256 checksums and a combined event log into
 /// `dir`. Only a newly created directory is made private; an existing directory
 /// chosen by the user keeps its permissions.
-pub fn export_evidence(
+/// Same as `export_evidence`, additionally writing manual "mark moment"
+/// annotations into the manifest.
+pub fn export_evidence_with_marks(
     dir: &Path,
     entries: &[EvidenceEntry],
     screens: &[(u64, String)],
     events: &[EventEntry],
+    marks: &[EvidenceMark],
 ) -> Result<ExportStats, String> {
     config::ensure_private_dir(dir)
         .map_err(|err| format!("Не удалось создать {}: {err}", dir.display()))?;
@@ -108,6 +118,7 @@ pub fn export_evidence(
         },
         "context": context,
         "files": files,
+        "marks": marks,
         "sessions": entries,
         "secrets_warning": "Записи терминала и events.log могут содержать введённые секреты.",
     });
@@ -203,6 +214,7 @@ mod tests {
             session_id: 1,
             status: Some("завершена".into()),
             profile_id: None,
+            host_key_fingerprint: None,
             title: "prod".into(),
             profile: "prod".into(),
             kind: "ssh".into(),
@@ -227,7 +239,12 @@ mod tests {
         let screens = vec![(1u64, "screen contents".to_owned())];
         let target = dir.join("export");
 
-        let stats = export_evidence(&target, &[entry], &screens, &events).unwrap();
+        let marks = vec![EvidenceMark {
+            at: "2026-12-15T12:01:00+07:00".into(),
+            comment: "воспроизведён дефект".into(),
+        }];
+        let stats =
+            export_evidence_with_marks(&target, &[entry], &screens, &events, &marks).unwrap();
         assert_eq!(stats.copied_recordings, 1);
         assert_eq!(stats.screen_snapshots, 1);
         assert_eq!(
@@ -249,6 +266,7 @@ mod tests {
         assert!(files.iter().any(|file| file["role"] == "recording"));
         assert!(files.iter().any(|file| file["role"] == "events"));
         assert!(target.join("manifest.sha256").exists());
+        assert_eq!(manifest["marks"][0]["comment"], "воспроизведён дефект");
         let event_log = std::fs::read_to_string(target.join("events.log")).unwrap();
         assert!(event_log.contains("[триггер] prod#1: matched"));
     }

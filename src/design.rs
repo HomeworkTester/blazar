@@ -610,6 +610,7 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Folder,
 }
 
 /// Clickable/draggable Blazar brand used as a dashboard button and as the
@@ -1010,6 +1011,34 @@ fn draw_icon(
         Icon::Maximize => {
             let outer = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
             painter.rect_stroke(outer, 2.0, stroke, egui::StrokeKind::Inside);
+        }
+        Icon::Folder => {
+            let body = egui::Rect::from_center_size(
+                egui::pos2(center.x, center.y + 1.5),
+                egui::vec2(15.0, 10.0),
+            );
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(body.min.x, body.min.y),
+                    egui::pos2(body.min.x + 5.0, body.min.y - 3.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(body.min.x + 5.0, body.min.y - 3.0),
+                    egui::pos2(body.min.x + 8.0, body.min.y - 3.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(body.min.x + 8.0, body.min.y - 3.0),
+                    egui::pos2(body.min.x + 10.0, body.min.y),
+                ],
+                stroke,
+            );
         }
         Icon::Restore => {
             let back = egui::Rect::from_center_size(

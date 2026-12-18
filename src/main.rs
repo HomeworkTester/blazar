@@ -9,6 +9,7 @@ mod log;
 mod metrics;
 mod script;
 mod session;
+mod sftp;
 mod shell;
 mod terminal;
 mod trigger;

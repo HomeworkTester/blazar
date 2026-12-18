@@ -77,7 +77,7 @@ Blazar проверяет обновления сам. Настройка не �
 ## Ручное обновление
 
 ```bash
-TAG=v0.3.0   # укажите нужный тег
+TAG=v0.3.1   # укажите нужный тег
 
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu"
 curl -fLO "https://github.com/HomeworkTester/blazar/releases/download/$TAG/blazar-x86_64-unknown-linux-gnu.sha256"
@@ -123,10 +123,10 @@ curl -fsSL https://raw.githubusercontent.com/HomeworkTester/blazar/release/VERSI
 ```bash
 # 1. Поднять версию в Cargo.toml, VERSION и CHANGELOG.md
 # 2. Закоммитить и протолкнуть main
-git tag -a v0.3.0 -m "Blazar 0.3.0"
-git push origin main v0.3.0
+git tag -a v0.3.1 -m "Blazar 0.3.0"
+git push origin main v0.3.1
 # 3. Обновить release-ветку на тот же коммит
-git branch -f release v0.3.0
+git branch -f release v0.3.1
 git push --force-with-lease origin release
 ```
 

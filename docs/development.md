@@ -120,6 +120,7 @@ cargo test update -- --ignored
 | `BLAZAR_DEMO_PALETTE` | Открыть палитру. |
 | `BLAZAR_DEMO_MANAGER=connections\|keys` | Открыть менеджер. |
 | `BLAZAR_DEMO_DASHBOARD` | Открыть дашборд. |
+| `BLAZAR_DEMO_SFTP` | Открыть SFTP-панель. |
 | `BLAZAR_DEMO_SETTINGS=general\|terminal\|dashboard\|updates\|hotkeys\|scripts` | Открыть вкладку настроек или окно скриптов. |
 | `BLAZAR_DEMO_SESSIONS`, `BLAZAR_DEMO_DEPLOY` | Открыть сессии/мастер деплоя. |
 | `BLAZAR_DEMO_UNSAVED=host` | Открыть незарегистрированный SSH-хост (для проверки отметки «не сохранён»). |

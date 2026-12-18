@@ -253,6 +253,9 @@ pub struct EvidenceEntry {
     /// Stable profile id (0.3.0+); older entries only have the profile name.
     #[serde(default)]
     pub profile_id: Option<String>,
+    /// Fingerprint from the user's known_hosts for this session host.
+    #[serde(default)]
+    pub host_key_fingerprint: Option<String>,
     pub title: String,
     pub profile: String,
     pub kind: String,
@@ -287,6 +290,7 @@ pub struct Session {
     pub detached: Arc<AtomicBool>,
     pub trigger_hits: Arc<AtomicUsize>,
     pub hooks: Hooks,
+    pub host_key_fingerprint: Option<String>,
     /// True while this pane is the focused/active pane in its window.
     pub active: Arc<AtomicBool>,
     pub rt: Runtime,
@@ -871,6 +875,34 @@ pub(crate) fn ssh_config_host_port(host: &str) -> (String, u16) {
     (hostname, port)
 }
 
+fn host_key_fingerprint(profile: &Profile) -> Option<String> {
+    if profile.kind != ProfileKind::Ssh || profile.host.trim().is_empty() {
+        return None;
+    }
+    let (hostname, mut port) = ssh_config_host_port(profile.host.trim());
+    if let Some(explicit) = profile.port {
+        port = explicit;
+    }
+    let target = if port == 22 {
+        hostname
+    } else {
+        format!("[{hostname}]:{port}")
+    };
+    let output = std::process::Command::new("ssh-keygen")
+        .args(["-F", &target, "-l"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
 /// True only when the target host already has an entry in known_hosts. The
 /// saved password (askpass) is used only for known hosts; first connections
 /// are confirmed interactively in the terminal, so a new host key is never
@@ -994,6 +1026,7 @@ impl Session {
             None
         };
         let env = HookEnv::from_profile(id, profile, recording_path.clone());
+        let host_key_fingerprint = host_key_fingerprint(profile);
 
         let screen_name = if cfg.general.persistent_sessions && screen_available() {
             Some(profile.screen_session.clone().unwrap_or_else(|| {
@@ -1306,6 +1339,7 @@ impl Session {
             detached,
             trigger_hits,
             hooks: profile.hooks.clone(),
+            host_key_fingerprint,
             active,
             rt: rt.clone(),
             title_slot,
@@ -1587,6 +1621,7 @@ impl Session {
             session_id: self.id,
             status,
             profile_id: (!self.profile.id.is_empty()).then(|| self.profile.id.clone()),
+            host_key_fingerprint: self.host_key_fingerprint.clone(),
             title: self.title(),
             profile: self.profile_name.clone(),
             kind: self.profile.kind.as_str().to_owned(),
